@@ -5492,10 +5492,14 @@ async function sincronizarEstadoCompartido() {
         const session=await sessionResponse.json();
         if(session.usuario!==sessionStorage.getItem("usuarioLogueado")){sessionStorage.clear();window.location.replace("/login.html");return;}
         sessionStorage.setItem("rolUsuario",session.rol);
+        if(session.nombre)sessionStorage.setItem("nombreUsuario",session.nombre);
         // Commit linked changes (OT, stock, oil and ledger) in one transaction.
         const protectedKeys=["corssen_programa_v2","corssen_fichas_v2","flota_vehiculos_v3","flota_maquinarias_v3"];
+        const puedeEditarProg = typeof puedeEditarProgramaMantencion === "function"
+            ? puedeEditarProgramaMantencion()
+            : (String(sessionStorage.getItem("usuarioLogueado") || "").toLowerCase().trim().startsWith("rodrigo") || String(sessionStorage.getItem("nombreUsuario") || "").toLowerCase().trim().startsWith("rodrigo"));
         const entries=sincronizacionPreparada ? [...cambiosCompartidos].filter(([key])=>{
-            if(!esUsuarioAdministrador() && protectedKeys.includes(key) && !cambiosCompartidos.has("flota_mantenciones_v3")){conflictosCompartidos.add(key);return false;}
+            if(!esUsuarioAdministrador() && protectedKeys.includes(key) && !(key==="corssen_programa_v2" && puedeEditarProg) && !cambiosCompartidos.has("flota_mantenciones_v3")){conflictosCompartidos.add(key);return false;}
             return !conflictosCompartidos.has(key);
         }) : [];
         if(entries.length) {
@@ -5518,8 +5522,11 @@ async function sincronizarEstadoCompartido() {
         const remote = await resp.json();
         if(remote.user) {
             sessionStorage.setItem("usuarioLogueado",remote.user.usuario);
+            const prevEditProg=typeof puedeEditarProgramaMantencion==="function"?puedeEditarProgramaMantencion():false;
+            if(remote.user.nombre)sessionStorage.setItem("nombreUsuario",remote.user.nombre);
             sessionStorage.setItem("rolUsuario",remote.user.rol);
             actualizarPermisosFichasTecnicas();actualizarPermisosFlotaRegistrada();actualizarPermisosModuloRespaldos();
+            if(typeof puedeEditarProgramaMantencion==="function"&&puedeEditarProgramaMantencion()!==prevEditProg&&typeof renderizarProgramaMaestro==="function"){try{renderizarProgramaMaestro();}catch(_){}}
         }
         let changed = false;
         for(const entry of remote.entries) {

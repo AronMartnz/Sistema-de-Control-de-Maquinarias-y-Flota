@@ -235,6 +235,30 @@ function verificarAdmin(req: express.Request, res: express.Response, next: expre
     next();
 }
 
+function verificarPermisoProgramaMantencion(req: express.Request, res: express.Response, next: express.NextFunction) {
+    const usuarioHeader = String(req.headers["x-usuario"] || "").toLowerCase().trim();
+    if (!usuarioHeader) {
+        return res.status(401).json({ mensaje: "No estás autenticado. Falta encabezado de usuario." });
+    }
+    const usuarios = leerUsuarios();
+    if (!usuarios) {
+        return res.status(500).json({ mensaje: "Error al leer la base de datos de usuarios." });
+    }
+    const usuarioEncontrado = usuarios.find(
+        u => String(u.usuario).toLowerCase() === usuarioHeader
+    );
+    if (!usuarioEncontrado) {
+        return res.status(401).json({ mensaje: "El usuario especificado no existe." });
+    }
+    const rolLower = String(usuarioEncontrado.rol || "").toLowerCase().trim();
+    const userLower = String(usuarioEncontrado.usuario || "").toLowerCase().trim();
+    const nombreLower = String(usuarioEncontrado.nombre || "").toLowerCase().trim();
+    if (rolLower === "admin" || userLower.startsWith("rodrigo") || nombreLower.startsWith("rodrigo")) {
+        return next();
+    }
+    return res.status(403).json({ mensaje: "No tienes permisos para editar en el Programa de Mantención." });
+}
+
 // =====================================================
 // RUTAS API
 // =====================================================
@@ -959,7 +983,7 @@ app.get("/api/programa", (req, res) => {
     res.json(leerPrograma());
 });
 
-app.put("/api/programa/:cod", verificarAdmin, (req, res) => {
+app.put("/api/programa/:cod", verificarPermisoProgramaMantencion, (req, res) => {
     try {
         const cod = decodeURIComponent(req.params.cod).trim();
         const datosEquipo = req.body || {};

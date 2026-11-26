@@ -793,12 +793,12 @@ function renderizarProgramaMaestro() {
                     <button class="btn-primario" style="padding:4px 8px; font-size:11px;" onclick="iniciarMantencionParaEquipo('${item.cod}')" title="Crear Orden de Mantención y Rebajar Stock">
                         🔧 Mantención
                     </button>
-                    <button class="btn-secundario" style="padding:4px 8px; font-size:11px; background:#eff6ff; border-color:#93c5fd; color:#1d4ed8; font-weight:700;" onclick="abrirModalEditarEquipoPrograma('${item.cod}')" title="Modificar parámetros de mantención">
+                    ${puedeEditarProgramaMantencion() ? `<button class="btn-secundario" style="padding:4px 8px; font-size:11px; background:#eff6ff; border-color:#93c5fd; color:#1d4ed8; font-weight:700;" onclick="abrirModalEditarEquipoPrograma('${item.cod}')" title="Modificar parámetros de mantención">
                         ⚙️ Modificar
-                    </button>
-                    <button class="btn-peligro" style="padding:4px 8px; font-size:11px;" onclick="eliminarEquipoPrograma('${item.cod}')" title="Eliminar equipo del catálogo y programa">
+                    </button>` : ""}
+                    ${esUsuarioAdministrador() ? `<button class="btn-peligro" style="padding:4px 8px; font-size:11px;" onclick="eliminarEquipoPrograma('${item.cod}')" title="Eliminar equipo del catálogo y programa">
                         🗑️ Eliminar
-                    </button>
+                    </button>` : ""}
                 </div>
             </td>
         </tr>
@@ -1575,6 +1575,14 @@ function esUsuarioAdministrador() {
     return (sessionStorage.getItem("rolUsuario") || "").toLowerCase().trim() === "admin";
 }
 
+function puedeEditarProgramaMantencion() {
+    if (esUsuarioAdministrador()) return true;
+    const usuario = (typeof sessionStorage !== "undefined" ? (sessionStorage.getItem("usuarioLogueado") || "") : "").toLowerCase().trim();
+    const nombre = (typeof sessionStorage !== "undefined" ? (sessionStorage.getItem("nombreUsuario") || "") : "").toLowerCase().trim();
+    return usuario.startsWith("rodrigo") || nombre.startsWith("rodrigo");
+}
+window.puedeEditarProgramaMantencion = puedeEditarProgramaMantencion;
+
 function actualizarPermisosFichasTecnicas() {
     const esAdmin = esUsuarioAdministrador();
     const btnNueva = document.getElementById("btnNuevaFichaTecnica");
@@ -1592,7 +1600,7 @@ function actualizarPermisosFichasTecnicas() {
         badgeRestringido.style.display = esAdmin ? "none" : "inline-flex";
     }
     if (btnNuevoProg) {
-        btnNuevoProg.style.display = esAdmin ? "inline-flex" : "none";
+        btnNuevoProg.style.display = puedeEditarProgramaMantencion() ? "inline-flex" : "none";
     }
 }
 
@@ -1672,8 +1680,8 @@ function actualizarPermisosModuloRespaldos() {
 }
 
 function abrirModalEditarEquipoPrograma(cod) {
-    if (!esUsuarioAdministrador()) {
-        alert("⛔ Acceso Denegado: Esta función está reservada exclusivamente para el Rol de Administración.");
+    if (!puedeEditarProgramaMantencion()) {
+        alert("⛔ Acceso Denegado: Esta función está reservada para Administración y usuarios autorizados en Programa de Mantención.");
         return;
     }
 
@@ -1710,8 +1718,8 @@ function cerrarModalEditarEquipoPrograma() {
 }
 
 async function guardarEdicionEquipoPrograma() {
-    if (!esUsuarioAdministrador()) {
-        alert("⛔ Acceso Restringido: Únicamente los usuarios con rol de Administración tienen autorización para modificar parámetros de flota.");
+    if (!puedeEditarProgramaMantencion()) {
+        alert("⛔ Acceso Restringido: Únicamente Administración y usuarios autorizados pueden modificar parámetros en el Programa de Mantención.");
         return;
     }
 
@@ -1755,8 +1763,9 @@ async function guardarEdicionEquipoPrograma() {
         corssenPrograma.push(nuevoObj);
     }
 
-    // 1. Sincronizar catálogo de Maquinarias Pesadas (Grúas, Horquillas, etc.)
-    if (Array.isArray(maquinarias)) {
+    const esAdminEdicion = esUsuarioAdministrador();
+    // 1. Sincronizar catálogo de Maquinarias Pesadas (solo Admin)
+    if (esAdminEdicion && Array.isArray(maquinarias)) {
         const mIdx = maquinarias.findIndex(m => (m.numeroMaquinaria || m.id || "").toUpperCase() === codUpper);
         if (mIdx !== -1) {
             maquinarias[mIdx].estado = estado;
@@ -1769,8 +1778,8 @@ async function guardarEdicionEquipoPrograma() {
         }
     }
 
-    // 2. Sincronizar catálogo de Vehículos (Camionetas, Camiones, etc.)
-    if (Array.isArray(vehiculos)) {
+    // 2. Sincronizar catálogo de Vehículos (solo Admin)
+    if (esAdminEdicion && Array.isArray(vehiculos)) {
         const vIdx = vehiculos.findIndex(v => (v.codigo || v.id || v.patente || "").toUpperCase() === codUpper || (v.patente && v.patente.toUpperCase() === codUpper));
         if (vIdx !== -1) {
             vehiculos[vIdx].estado = estado;
@@ -1783,8 +1792,8 @@ async function guardarEdicionEquipoPrograma() {
         }
     }
 
-    // 3. Sincronizar con ficha técnica si existe el equipo
-    if (corssenFichas && corssenFichas[cod]) {
+    // 3. Sincronizar con ficha técnica si existe el equipo (solo Admin)
+    if (esAdminEdicion && corssenFichas && corssenFichas[cod]) {
         corssenFichas[cod].nombre = equipo;
         corssenFichas[cod].marca = marca;
         corssenFichas[cod].estado = estado;
@@ -1793,8 +1802,12 @@ async function guardarEdicionEquipoPrograma() {
         corssenFichas[cod].responsable = responsable;
     }
 
-    // 4. Persistir todo en almacenamiento local y registrar timestamp inmediato
-    guardarTodo();
+    // 4. Persistir en almacenamiento local y registrar timestamp inmediato
+    if (esAdminEdicion) {
+        guardarTodo();
+    } else {
+        localStorage.setItem("corssen_programa_v2", JSON.stringify(corssenPrograma));
+    }
     const ahoraTs = Date.now();
     localStorage.setItem("corssen_ultima_modificacion_ts", String(ahoraTs));
 
@@ -1810,8 +1823,8 @@ async function guardarEdicionEquipoPrograma() {
             body: JSON.stringify(nuevoObj)
         });
 
-        // Si existe ficha, persistir también actualización en endpoint de fichas
-        if (corssenFichas && corssenFichas[cod]) {
+        // Si existe ficha y es admin, persistir también actualización en endpoint de fichas
+        if (esAdminEdicion && corssenFichas && corssenFichas[cod]) {
             fetch(`/api/fichas/${encodeURIComponent(cod)}`, {
                 method: "PUT",
                 headers: {
@@ -1906,8 +1919,8 @@ async function sincronizarProgramaDesdeServidor() {
 }
 
 function abrirModalNuevoEquipoPrograma() {
-    if (!esUsuarioAdministrador()) {
-        alert("⛔ Acceso Restringido: Únicamente el Administrador puede registrar nuevos equipos.");
+    if (!puedeEditarProgramaMantencion()) {
+        alert("⛔ Acceso Restringido: Únicamente el Administrador o usuario autorizado puede registrar equipos en el Programa de Mantención.");
         return;
     }
     const nuevoCod = prompt("Ingrese el Código único del nuevo equipo o herramienta (Ej: X-35, GPC-09, C-11, BAR-02):");

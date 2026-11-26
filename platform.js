@@ -31,7 +31,7 @@ export async function secureFetch(request,env,ctx,app){
   const publicStatus=request.method==='GET' && ['/api/servicio/estado','/api/mantenimiento/config'].includes(path);
   const token=(request.headers.get('Cookie')||'').match(/(?:^|;\s*)corssen_session=([^;]+)/)?.[1];
   const session=token?await db.prepare('SELECT usuario FROM app_sessions WHERE token_hash=? AND expires>?').bind(await hash(token),Date.now()).first():null;
-  const user=session?await db.prepare('SELECT usuario,rol,estado FROM usuarios WHERE lower(usuario)=?').bind(session.usuario).first():null;
+  const user=session?await db.prepare('SELECT usuario,nombre,rol,estado FROM usuarios WHERE lower(usuario)=?').bind(session.usuario).first():null;
   if(!user){if(protectedPage)return Response.redirect(new URL('/login.html',request.url),302);if(publicStatus){const headers=new Headers(request.headers);headers.delete('x-usuario');return app.fetch(new Request(request,{headers}),env,ctx);}return json({error:'SESION_REQUERIDA',mensaje:'Inicia sesión nuevamente'},401);}
   if(user.estado==='suspendido' && user.usuario!=='admin' && protectedPage)return Response.redirect(new URL('/login.html?suspendido=1',request.url),302);
   if(user.estado==='suspendido' && user.usuario!=='admin')return json({error:'USUARIO_SUSPENDIDO'},403);
@@ -41,11 +41,11 @@ export async function secureFetch(request,env,ctx,app){
    if((await service.json()).estadoServicio==='suspendido'||(await maintenance.json()).mantenimientoActivo)return json({error:'ACCESO_SUSPENDIDO'},403);
   }
   if(path.startsWith('/api/usuarios/admin') && user.usuario!=='admin')return json({error:'Acceso exclusivo del administrador general'},403);
-  const read=['GET','HEAD'].includes(request.method),admin=user.rol==='admin',general=user.usuario==='admin';
+  const read=['GET','HEAD'].includes(request.method),admin=user.rol==='admin',general=user.usuario==='admin',progEditor=admin||String(user.usuario||'').toLowerCase().trim().startsWith('rodrigo')||String(user.nombre||'').toLowerCase().trim().startsWith('rodrigo');
   const origin=request.headers.get('Origin');
   if(!read && origin && origin!==url.origin)return json({error:'Origen no autorizado'},403);
   if(path==='/api/logout'){await db.prepare('DELETE FROM app_sessions WHERE token_hash=?').bind(await hash(token)).run();return new Response('{}',{headers:{'Content-Type':'application/json','Set-Cookie':'corssen_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0'}});}
-  if(path==='/api/session')return json({usuario:user.usuario,rol:user.rol});
+  if(path==='/api/session')return json({usuario:user.usuario,nombre:user.nombre,rol:user.rol});
   if(path==='/api/updates'||path==='/api/updates/read')return await handleSystemUpdates(request,db,user);
   if(path==='/api/inventory/monthly'){
    if(request.method!=='GET')return json({error:'Método no permitido'},405);
@@ -54,7 +54,7 @@ export async function secureFetch(request,env,ctx,app){
   if(path==='/api/usuarios/claves' && !general)return json({error:'Acceso exclusivo del administrador general'},403);
   const ownAvatar=path==='/api/perfil/avatar'||path===`/api/usuarios/${encodeURIComponent(user.usuario)}/avatar`;
   if(path.startsWith('/api/usuarios') && !admin && !ownAvatar)return json({error:'Acceso exclusivo de administración'},403);
-  if(!read && (path.startsWith('/api/programa')||path.startsWith('/api/fichas')||path==='/api/sync/fichas') && !admin)return json({error:'Acceso exclusivo de administración'},403);
+  if(!read && (path.startsWith('/api/programa')||path.startsWith('/api/fichas')||path==='/api/sync/fichas') && !(admin || (path.startsWith('/api/programa') && ['PUT','POST'].includes(request.method) && progEditor)))return json({error:'Acceso exclusivo de administración'},403);
   if((path.startsWith('/api/mantenimiento/')||path.startsWith('/api/servicio/')) && !read && !general)return json({error:'Acceso exclusivo del administrador general'},403);
   if(path==='/api/soporte/conversaciones'||path==='/api/soporte/marcar-leido'||path==='/api/backup/cron-ejecutar'){if(!general)return json({error:'Acceso exclusivo del administrador general'},403);}
   if(protectedPage){if(path.includes('usuarios')&&!admin)return Response.redirect(new URL('/',request.url),302);const headers=new Headers(request.headers);headers.set('x-usuario',user.usuario);return app.fetch(new Request(request,{headers}),env,ctx);}
@@ -86,7 +86,7 @@ async function liveState(request,db,user){
   for(const key of stateKeys)if(data[key]!==undefined)await db.prepare('INSERT OR IGNORE INTO app_state(key,value) VALUES(?,?)').bind(key,JSON.stringify(data[key])).run();
   await db.prepare("INSERT OR IGNORE INTO app_state_meta(id) VALUES('initialized')").run();
  }
- if(request.method==='GET'){const {results}=await db.prepare('SELECT key,value,version FROM app_state').all();return json({ok:true,user:{usuario:user.usuario,rol:user.rol},entries:results.map(r=>({key:r.key,value:JSON.parse(r.value),version:r.version}))});}
+ if(request.method==='GET'){const {results}=await db.prepare('SELECT key,value,version FROM app_state').all();return json({ok:true,user:{usuario:user.usuario,nombre:user.nombre,rol:user.rol},entries:results.map(r=>({key:r.key,value:JSON.parse(r.value),version:r.version}))});}
  if(request.method!=='PUT')return json({error:'Método no permitido'},405);
  const body=await request.json();
  const changes=body.entries || [body];
@@ -106,7 +106,8 @@ async function liveState(request,db,user){
   if(tanks.some(t=>!t||!Number.isFinite(t.actual)||t.actual<0||(t.capacidad!==undefined&&t.actual>t.capacidad)))return json({error:'Saldo de combustible o aceite inválido'},400);
   const encoded=JSON.stringify(value);if(encoded.length>2000000)return json({error:'Datos demasiado grandes'},413);
   const current=await db.prepare('SELECT value,version FROM app_state WHERE key=?').bind(key).first();
-  if(user.rol!=='admin' && ['corssen_programa_v2','corssen_fichas_v2','flota_vehiculos_v3','flota_maquinarias_v3'].includes(key) && !allowedWorkOrderUpdate(key,current?JSON.parse(current.value):null,value,changes))return json({error:'Acceso exclusivo de administración'},403);
+  const canEditProg = user.rol==='admin' || String(user.usuario||'').toLowerCase().trim().startsWith('rodrigo') || String(user.nombre||'').toLowerCase().trim().startsWith('rodrigo');
+  if(user.rol!=='admin' && ['corssen_programa_v2','corssen_fichas_v2','flota_vehiculos_v3','flota_maquinarias_v3'].includes(key) && !(key==='corssen_programa_v2' && canEditProg) && !allowedWorkOrderUpdate(key,current?JSON.parse(current.value):null,value,changes))return json({error:'Acceso exclusivo de administración'},403);
   if(current?.value===encoded){versions[key]=current.version;continue;}
   if((current?.version||0)!==version)return json({error:'CONFLICTO',mensaje:'Otro usuario modificó este módulo. Tus cambios se conservan en este dispositivo.'},409);
   const id=guard+key;
