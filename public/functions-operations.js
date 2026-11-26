@@ -5166,10 +5166,23 @@ async function cargarMensajesSoporteServidor(reproducirSonidoSiNuevos) {
                 }
             }
 
+            const ventanaAdmin = document.getElementById("ventanaChatSoporte");
+            const estaAbiertaAdmin = ventanaAdmin && ventanaAdmin.style.display === "flex";
+            const badgeFlotanteAdmin = document.getElementById("badgeNotifSoporte");
+            if (badgeFlotanteAdmin && !estaAbiertaAdmin) {
+                if (countPendientes > 0) {
+                    badgeFlotanteAdmin.style.display = "flex";
+                    badgeFlotanteAdmin.textContent = String(countPendientes);
+                } else {
+                    badgeFlotanteAdmin.style.display = "none";
+                    badgeFlotanteAdmin.textContent = "0";
+                }
+            }
+
             if (countPendientes > 0 && Array.isArray(data.ultimosPendientes) && data.ultimosPendientes.length > 0) {
-                const primerPendiente = data.ultimosPendientes[0];
+                const ultimoPendiente = data.ultimosPendientes[data.ultimosPendientes.length - 1];
                 if (typeof window.mostrarToastSoporteAdmin === "function") {
-                    window.mostrarToastSoporteAdmin(primerPendiente);
+                    window.mostrarToastSoporteAdmin(ultimoPendiente);
                 }
             }
         }
@@ -5332,7 +5345,7 @@ async function enviarMensajeUsuarioSoporte(texto, idPreguntaRapida, forzarEsSopo
             usuario: usuarioActual,
             nombre: nombreActual,
             rol: esAdminGeneral ? "admin" : "operador",
-            destinatario: esSoporte ? operadorActivoChatAdmin : "admin",
+            destinatario: esSoporte ? ((typeof operadorActivoChatAdmin !== "undefined" && operadorActivoChatAdmin) ? operadorActivoChatAdmin : ([...mensajesChatLocales].reverse().find(m => !m.esSoporte && m.usuario)?.usuario || "daniel")) : "admin",
             esSoporte: esSoporte
         };
 
@@ -5494,8 +5507,11 @@ async function sincronizarEstadoCompartido() {
         sessionStorage.setItem("rolUsuario",session.rol);
         // Commit linked changes (OT, stock, oil and ledger) in one transaction.
         const protectedKeys=["corssen_programa_v2","corssen_fichas_v2","flota_vehiculos_v3","flota_maquinarias_v3"];
+        const puedeEditarProg = typeof puedeEditarProgramaMantencion === "function"
+            ? puedeEditarProgramaMantencion()
+            : String(sessionStorage.getItem("usuarioLogueado") || "").toLowerCase().trim().startsWith("rodrigo");
         const entries=sincronizacionPreparada ? [...cambiosCompartidos].filter(([key])=>{
-            if(!esUsuarioAdministrador() && protectedKeys.includes(key) && !cambiosCompartidos.has("flota_mantenciones_v3")){conflictosCompartidos.add(key);return false;}
+            if(!esUsuarioAdministrador() && protectedKeys.includes(key) && !(key==="corssen_programa_v2" && puedeEditarProg) && !cambiosCompartidos.has("flota_mantenciones_v3")){conflictosCompartidos.add(key);return false;}
             return !conflictosCompartidos.has(key);
         }) : [];
         if(entries.length) {

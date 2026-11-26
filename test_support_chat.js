@@ -90,3 +90,13 @@ test('profile avatar markup supports photos/presets and escapes unsafe values wi
  const text=fs.readFileSync('functions-operations.js','utf8');const ast=ts.createSourceFile('ops.js',text,ts.ScriptTarget.Latest,true,ts.ScriptKind.JS);const code=['escapeHtmlSoporte','avatarHtmlSoporte'].map(name=>ast.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name.text===name).getText(ast)).join('\n');const ctx={};vm.createContext(ctx);vm.runInContext(code,ctx);
  assert.match(ctx.avatarHtmlSoporte('avatar-camion'),/🚚/);assert.match(ctx.avatarHtmlSoporte('https://example.com/photo.png'),/<img/);assert.match(ctx.avatarHtmlSoporte('https://example.com/" onload="alert(1)'),/&quot;/);assert.doesNotMatch(ctx.avatarHtmlSoporte('javascript:alert(1)'),/<img/);assert.doesNotMatch(ctx.avatarHtmlSoporte('data:image/svg+xml;base64,abc'),/<img/);assert.match(ctx.avatarHtmlSoporte(null),/👤/);assert.match(ctx.avatarHtmlSoporte('avatar-admin',true),/🤖/);
 });
+
+test('admin reply automatically marks operator messages as read for double blue checkmarks',async()=>{
+ const env=setup();
+ await call(env,'daniel','','POST',{texto:'Consulta sobre grúa'});
+ let before=await(await call(env,'daniel')).json();
+ assert.equal(before.mensajes[0].leidoPorDestinatario,false);
+ await call(env,'admin','','POST',{texto:'Ya quedó revisada',destinatario:'daniel'});
+ let after=await(await call(env,'daniel')).json();
+ assert.equal(after.mensajes[0].leidoPorDestinatario,true);
+});

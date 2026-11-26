@@ -151,3 +151,20 @@ test('D1 quota exhaustion returns service unavailable instead of invalid credent
  assert.equal(response.status,503);const body=await response.json();assert.equal(body.error,'CUPO_BASE_DATOS_AGOTADO');assert.match(body.mensaje,/No es un error de contraseña/);
  assert.equal(response.headers.get('set-cookie'),null);
 });
+
+test('rodrigo o. can edit maintenance program entries but remains restricted from fleet sheets and deletions',async()=>{
+ const {call,login}=setup();
+ const admin=await login('admin');
+ const rPass=crypto.randomUUID();
+ assert.equal((await call('/api/usuarios','POST',{usuario:'rodrigo o.',nombre:'Rodrigo O.',password:rPass,rol:'operador'},admin)).status,200);
+ const rLogin=await call('/api/login','POST',{usuario:'rodrigo o.',password:rPass});
+ assert.equal(rLogin.status,200);
+ const rodrigo=rLogin.headers.get('set-cookie').split(';')[0];
+ assert.equal((await call('/api/programa/GPC-01','PUT',{equipo:'Grúa Editada por Rodrigo',estado:'Operativo'},rodrigo)).status,200);
+ assert.equal((await call('/api/programa/GPC-01','DELETE',undefined,rodrigo)).status,403);
+ assert.equal((await call('/api/fichas/GPC-01','PUT',{nombre:'Bloqueado'},rodrigo)).status,403);
+ const st=await(await call('/api/state','GET',undefined,admin)).json();
+ const progVer=st.entries.find(e=>e.key==='corssen_programa_v2')?.version ?? 0;
+ assert.equal((await call('/api/state','PUT',{key:'corssen_programa_v2',value:[{cod:'GPC-01',equipo:'Grúa Editada'}],version:progVer},rodrigo)).status,200);
+ assert.equal((await call('/api/state','PUT',{key:'flota_vehiculos_v3',value:[],version:0},rodrigo)).status,403);
+});
