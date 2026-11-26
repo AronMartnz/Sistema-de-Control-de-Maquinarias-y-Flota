@@ -38,9 +38,7 @@ export async function handleSupportChat(request, env) {
       const ayuda=tema ? SoporteBot.temas[tema] : null;
       const bot=ayuda ? {id:'BOT-'+crypto.randomUUID(),usuario:'asistente_servitec',destinatario:caller,nombre:'Asistente automático ServiTec Pro',rol:'bot',texto:ayuda.respuesta,tituloContexto:ayuda.titulo,timestamp:now.toISOString(),hora:message.hora,esSoporte:true,esBot:true,guardado:true,leidoPorDestinatario:false} : null;
       const guardar=m=>db.prepare('INSERT INTO soporte_chat (id,usuario,destinatario,data) VALUES (?,?,?,?)').bind(m.id,m.usuario,m.destinatario,JSON.stringify(m));
-      const ops = bot ? [guardar(message),guardar(bot)] : [guardar(message)];
-      if (admin) ops.push(db.prepare("UPDATE soporte_chat SET leido=1 WHERE usuario=? AND destinatario='admin'").bind(destinatario));
-      await db.batch(ops);
+      await db.batch(bot ? [guardar(message),guardar(bot)] : [guardar(message)]);
       return reply({ok:true,guardado:true,mensajeEnviado:message,mensajeBot:bot});
     }
     if (isMessages && request.method === 'DELETE') {
@@ -62,21 +60,6 @@ export async function handleSupportChat(request, env) {
     const pendientes = mensajes.filter(m => !m.esSoporte && !m.leidoPorAdmin);
     if (path === '/api/soporte/conversaciones') {
       const conversaciones = new Map(['daniel','rodrigo','operador'].map(usuario => [usuario,{usuario,nombre:usuario,rol:'operador',avatar:'👤',totalMensajes:0,sinLeer:0}]));
-      try {
-        const reg = await db.prepare("SELECT usuario, nombre, rol, avatar FROM usuarios WHERE lower(usuario) != 'admin'").all();
-        for (const u of (reg.results || [])) {
-          const uid = String(u.usuario || "").toLowerCase().trim();
-          if (!uid || uid === "admin") continue;
-          if (!conversaciones.has(uid)) {
-            conversaciones.set(uid, {usuario: uid, nombre: u.nombre || uid, rol: u.rol || 'operador', avatar: u.avatar || '👤', totalMensajes: 0, sinLeer: 0});
-          } else {
-            const cur = conversaciones.get(uid);
-            if (u.nombre) cur.nombre = u.nombre;
-            if (u.rol) cur.rol = u.rol;
-            if (u.avatar) cur.avatar = u.avatar;
-          }
-        }
-      } catch (_) {}
       for (const m of mensajes) {
         const usuario=m.esSoporte?m.destinatario:m.usuario;
         const c=conversaciones.get(usuario)||{usuario,nombre:m.nombre||usuario,rol:m.rol,avatar:'👤',totalMensajes:0,sinLeer:0};
