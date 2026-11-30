@@ -48,11 +48,11 @@ function auditDiff(key,beforeValue,afterValue){
  }
  return out;
 }
-function auditInsertStatements(db,key,beforeValue,afterValue,user,createdAt){
- const moduleName=AUDIT_MODULE_NAMES[key]||key;
- return auditDiff(key,beforeValue,afterValue).map(change=>db.prepare('INSERT INTO corssen_audit_log (id,actor,role,module_key,module_name,record_id,action,changed_fields_json,before_json,after_json,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)').bind(
+function auditInsertStatements(db,key,beforeValue,afterValue,user,createdAt,expectedVersion){
+ const moduleName=AUDIT_MODULE_NAMES[key]||key,encoded=JSON.stringify(afterValue);
+ return auditDiff(key,beforeValue,afterValue).map(change=>db.prepare('INSERT INTO corssen_audit_log (id,actor,role,module_key,module_name,record_id,action,changed_fields_json,before_json,after_json,created_at) SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM app_state WHERE key=? AND version=? AND value=?)').bind(
   crypto.randomUUID(),user.usuario,user.rol,key,moduleName,change.id,change.action,JSON.stringify(change.fields),
-  change.before===null?null:JSON.stringify(change.before),change.after===null?null:JSON.stringify(change.after),createdAt
+  change.before===null?null:JSON.stringify(change.before),change.after===null?null:JSON.stringify(change.after),createdAt,key,expectedVersion,encoded
  ));
 }
 export async function secureFetch(request,env,ctx,app){
@@ -181,7 +181,7 @@ async function liveState(request,db,user){
   if(user.rol!=='admin' && ['corssen_programa_v2','corssen_fichas_v2','flota_vehiculos_v3','flota_maquinarias_v3'].includes(key) && !allowedWorkOrderUpdate(key,current?JSON.parse(current.value):null,value,changes))return json({error:'Acceso exclusivo de administración'},403);
   if(current?.value===encoded){versions[key]=current.version;continue;}
   if((current?.version||0)!==version)return json({error:'CONFLICTO',mensaje:'Otro usuario modificó este módulo. Tus cambios se conservan en este dispositivo.'},409);
-  auditStatements.push(...auditInsertStatements(db,key,current?JSON.parse(current.value):null,value,user,auditNow));
+  auditStatements.push(...auditInsertStatements(db,key,current?JSON.parse(current.value):null,value,user,auditNow,version+1));
   const id=guard+key;
   statements.push(db.prepare('INSERT OR IGNORE INTO app_state(key,value,version) VALUES(?,?,0)').bind(key,encoded));
   statements.push(db.prepare('INSERT INTO app_state_guard(id,valid) SELECT ?,CASE WHEN EXISTS(SELECT 1 FROM app_state WHERE key=? AND version=?) THEN 1 ELSE 0 END').bind(id,key,version));
@@ -228,8 +228,11 @@ async function records(request,db,user,app,env,ctx){
   if(sheet){if(body)value[code]={...value[code],...body,codigo:code};else delete value[code];}
   else{const index=value.findIndex(p=>String(p.cod).toUpperCase()===code);if(body){const next={...(value[index]||{}),...body,cod:code};if(index<0)value.push(next);else value[index]=next;}else if(index>=0)value.splice(index,1);}
  }
- const result=await db.prepare('UPDATE app_state SET value=?,version=version+1 WHERE key=? AND version=?').bind(JSON.stringify(value),key,row.version).run();
- if(!result.meta?.changes&&!result.changes)return json({error:'CONFLICTO',mensaje:'Otra sesión modificó este módulo; vuelve a intentarlo'},409);
+ await ensureAuditLog(db);
+ const encoded=JSON.stringify(value),auditStatements=auditInsertStatements(db,key,JSON.parse(row.value),value,user,Date.now(),row.version+1);
+ const result=await db.batch([db.prepare('UPDATE app_state SET value=?,version=version+1 WHERE key=? AND version=?').bind(encoded,key,row.version),...auditStatements]);
+ const updateResult=result?.[0];
+ if(!updateResult?.meta?.changes&&!updateResult?.changes)return json({error:'CONFLICTO',mensaje:'Otra sesión modificó este módulo; vuelve a intentarlo'},409);
  return json({ok:true,mensaje:'Registro guardado',version:row.version+1});
 }
 // Operators may update operational readings/history only together with work orders;
