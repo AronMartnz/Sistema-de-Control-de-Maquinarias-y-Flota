@@ -2120,6 +2120,49 @@
                         </table>
                     </div>
                 </div>
+
+                <div id="panelAuditoriaCambios" class="caja-tabla" style="margin-top:24px; border:1px solid #dbe5f2; border-radius:16px; overflow:hidden;">
+                    <div class="caja-header" style="display:flex; justify-content:space-between; align-items:center; gap:16px; flex-wrap:wrap;">
+                        <div>
+                            <h3 style="margin:0 0 5px;">🧾 Historial de cambios por módulo</h3>
+                            <span id="resumenAuditoriaCambios" style="font-size:12px; color:#64748b;">Registro verificable de usuarios, registros y campos modificados.</span>
+                        </div>
+                        <button type="button" class="btn-secundario" onclick="cargarAuditoriaCambios(true)">↻ Actualizar historial</button>
+                    </div>
+                    <div style="padding:16px 18px 8px; color:#63728a; font-size:12px;">
+                        La auditoría empieza a registrar cambios desde la activación de esta versión; no genera un historial retroactivo.
+                    </div>
+                    <div style="padding:8px 18px 16px; display:flex; flex-wrap:wrap; gap:9px; align-items:center;">
+                        <input id="filtroAuditoriaTexto" type="search" placeholder="Buscar usuario, módulo o registro…" oninput="filtrarAuditoriaCambios()" style="min-width:220px; flex:1; padding:9px 11px; border:1px solid #dbe3ed; border-radius:8px;">
+                        <select id="filtroAuditoriaModulo" onchange="cargarAuditoriaCambios(true)" style="padding:9px 10px; border:1px solid #dbe3ed; border-radius:8px;">
+                            <option value="">Todos los módulos</option>
+                        </select>
+                        <select id="filtroAuditoriaUsuario" onchange="cargarAuditoriaCambios(true)" style="padding:9px 10px; border:1px solid #dbe3ed; border-radius:8px;">
+                            <option value="">Todos los usuarios</option>
+                        </select>
+                        <select id="filtroAuditoriaAccion" onchange="cargarAuditoriaCambios(true)" style="padding:9px 10px; border:1px solid #dbe3ed; border-radius:8px;">
+                            <option value="">Todas las acciones</option>
+                            <option value="CREATE">Creación</option>
+                            <option value="UPDATE">Edición</option>
+                            <option value="DELETE">Eliminación</option>
+                        </select>
+                        <input id="filtroAuditoriaDesde" type="date" aria-label="Desde" onchange="cargarAuditoriaCambios(true)" style="padding:8px 9px; border:1px solid #dbe3ed; border-radius:8px;">
+                        <input id="filtroAuditoriaHasta" type="date" aria-label="Hasta" onchange="cargarAuditoriaCambios(true)" style="padding:8px 9px; border:1px solid #dbe3ed; border-radius:8px;">
+                    </div>
+                    <div class="tabla-responsive">
+                        <table class="tabla-general" style="min-width:840px;">
+                            <thead><tr><th>Usuario</th><th>Acción</th><th>Módulo</th><th>Registro</th><th>Fecha y hora</th><th>Detalle</th></tr></thead>
+                            <tbody id="tbodyAuditoriaCambios"><tr><td colspan="6" style="text-align:center; padding:24px; color:#64748b;">Desbloquea el centro para cargar la auditoría.</td></tr></tbody>
+                        </table>
+                    </div>
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; padding:12px 18px; color:#64748b; font-size:12px;">
+                        <span id="paginacionAuditoriaTexto">—</span>
+                        <div style="display:flex; gap:8px;">
+                            <button type="button" class="btn-secundario" id="btnAuditoriaAnterior" onclick="cambiarPaginaAuditoria(-1)" disabled>‹ Anterior</button>
+                            <button type="button" class="btn-secundario" id="btnAuditoriaSiguiente" onclick="cambiarPaginaAuditoria(1)" disabled>Siguiente ›</button>
+                        </div>
+                    </div>
+                </div>
             </div>
         </section>
 
@@ -3997,6 +4040,7 @@
     <script src="/support-bot.js"></script>
     <script src="/sidebar-toggle.js"></script>
     <script src="/script.js?v=20261002_cf_dark_v3"></script>
+    <script src="/audit-ui.js?v=20261130"></script>
 <dialog id="dialogInventario" class="inventario-dialog" aria-label="Gestión del artículo y ajuste de stock"><div id="contenidoDialogInventario"></div></dialog>
 </body>
 </html>
