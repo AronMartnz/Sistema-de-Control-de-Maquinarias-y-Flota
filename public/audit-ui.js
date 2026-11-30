@@ -15,6 +15,40 @@
     if (body) body.innerHTML = `<tr><td colspan="6" style="text-align:center;padding:24px;color:${isError ? "#b42318" : "#64748b"};">${escapeHtml(message)}</td></tr>`;
   }
 
+  function ensureAuditPanel() {
+    if (byId("panelAuditoriaCambios")) return true;
+    const host = byId("vistaContenidoRespaldos") || byId("respaldosMantencion");
+    if (!host) return false;
+    const panel = document.createElement("section");
+    panel.id = "panelAuditoriaCambios";
+    panel.className = "caja-tabla";
+    panel.style.cssText = "margin-top:24px;border:1px solid #dbe5f2;border-radius:16px;overflow:hidden;background:#fff;";
+    panel.innerHTML = `
+      <div class="caja-header" style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;">
+        <div><h3 style="margin:0 0 5px;">🧾 Historial de cambios por módulo</h3>
+        <span id="resumenAuditoriaCambios" style="font-size:12px;color:#64748b;">Registro de usuarios, registros y campos modificados.</span></div>
+        <button type="button" class="btn-secundario" onclick="cargarAuditoriaCambios(true)">↻ Actualizar historial</button>
+      </div>
+      <div style="padding:10px 18px;color:#63728a;font-size:12px;">La auditoría registra cambios desde la activación; no genera historial retroactivo.</div>
+      <div style="padding:8px 18px 16px;display:flex;flex-wrap:wrap;gap:9px;align-items:center;">
+        <input id="filtroAuditoriaTexto" type="search" placeholder="Buscar usuario, módulo o registro…" oninput="filtrarAuditoriaCambios()" style="min-width:220px;flex:1;padding:9px 11px;border:1px solid #dbe3ed;border-radius:8px;">
+        <select id="filtroAuditoriaModulo" onchange="cargarAuditoriaCambios(true)" style="padding:9px 10px;border:1px solid #dbe3ed;border-radius:8px;"><option value="">Todos los módulos</option></select>
+        <select id="filtroAuditoriaUsuario" onchange="cargarAuditoriaCambios(true)" style="padding:9px 10px;border:1px solid #dbe3ed;border-radius:8px;"><option value="">Todos los usuarios</option></select>
+        <select id="filtroAuditoriaAccion" onchange="cargarAuditoriaCambios(true)" style="padding:9px 10px;border:1px solid #dbe3ed;border-radius:8px;"><option value="">Todas las acciones</option><option value="CREATE">Creación</option><option value="UPDATE">Edición</option><option value="DELETE">Eliminación</option></select>
+        <input id="filtroAuditoriaDesde" type="date" aria-label="Desde" onchange="cargarAuditoriaCambios(true)" style="padding:8px 9px;border:1px solid #dbe3ed;border-radius:8px;">
+        <input id="filtroAuditoriaHasta" type="date" aria-label="Hasta" onchange="cargarAuditoriaCambios(true)" style="padding:8px 9px;border:1px solid #dbe3ed;border-radius:8px;">
+      </div>
+      <div class="tabla-responsive"><table class="tabla-general" style="min-width:840px;width:100%;"><thead><tr><th>Usuario</th><th>Acción</th><th>Módulo</th><th>Registro</th><th>Fecha y hora</th><th>Detalle</th></tr></thead>
+      <tbody id="tbodyAuditoriaCambios"><tr><td colspan="6" style="text-align:center;padding:24px;color:#64748b;">Cargando historial…</td></tr></tbody></table></div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 18px;color:#64748b;font-size:12px;">
+        <span id="paginacionAuditoriaTexto">—</span><div style="display:flex;gap:8px;">
+        <button type="button" class="btn-secundario" id="btnAuditoriaAnterior" onclick="cambiarPaginaAuditoria(-1)" disabled>‹ Anterior</button>
+        <button type="button" class="btn-secundario" id="btnAuditoriaSiguiente" onclick="cambiarPaginaAuditoria(1)" disabled>Siguiente ›</button></div>
+      </div>`;
+    host.appendChild(panel);
+    return true;
+  }
+
   function getFilters() {
     const fromText = byId("filtroAuditoriaDesde")?.value || "";
     const toText = byId("filtroAuditoriaHasta")?.value || "";
@@ -128,6 +162,7 @@
 
   window.cargarAuditoriaCambios = async function(resetPage = false) {
     if (resetPage) auditOffset = 0;
+    ensureAuditPanel();
     if (auditBusy) return;
     auditBusy = true;
     setMessage("Cargando historial de cambios…");
@@ -161,6 +196,7 @@
       window.renderizarModuloRespaldos = function(...args) {
         const result = originalRender.apply(this, args);
         if (sessionStorage.getItem("corssen_modulo_respaldos_desbloqueado") === "true") {
+          ensureAuditPanel();
           window.cargarAuditoriaCambios(true);
         }
         return result;
