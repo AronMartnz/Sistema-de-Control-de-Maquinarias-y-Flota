@@ -4875,7 +4875,10 @@ window.addEventListener("focus",sincronizarEstadoCompartido);
     const visible = content && section &&
       getComputedStyle(content).display !== "none" &&
       getComputedStyle(section).display !== "none";
-    if ((unlockedByState || visible) && !auditPanelLoaded) {
+    const accessGranted = Boolean(unlockedByState || visible);
+    const panel = byId("panelAuditoriaCambios");
+    if (panel) panel.style.display = accessGranted ? "block" : "none";
+    if (accessGranted && !auditPanelLoaded) {
       auditPanelLoaded = true;
       window.cargarAuditoriaCambios(true);
     }
@@ -4884,7 +4887,7 @@ window.addEventListener("focus",sincronizarEstadoCompartido);
   // Mount immediately: this script is loaded after the backup host is in the document.
   syncAuditPanel();
 
-  document.addEventListener("DOMContentLoaded", () => {
+  function initializeAuditPanel() {
     const originalRender = window.renderizarModuloRespaldos;
     if (typeof originalRender === "function") {
       window.renderizarModuloRespaldos = function(...args) {
@@ -4894,8 +4897,6 @@ window.addEventListener("focus",sincronizarEstadoCompartido);
       };
     }
     syncAuditPanel();
-    // Keep the panel present if backup rendering replaces the section,
-    // and detect when the protected content becomes visible.
     const auditObserver = new MutationObserver(syncAuditPanel);
     auditObserver.observe(document.body, {
       childList: true,
@@ -4903,5 +4904,10 @@ window.addEventListener("focus",sincronizarEstadoCompartido);
       attributes: true,
       attributeFilter: ["style", "class"]
     });
-  });
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initializeAuditPanel, { once: true });
+  } else {
+    initializeAuditPanel();
+  }
 })();
