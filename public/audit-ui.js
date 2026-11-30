@@ -207,6 +207,9 @@
     }
   }
 
+  // Mount immediately: this script is loaded after the backup host is in the document.
+  syncAuditPanel();
+
   document.addEventListener("DOMContentLoaded", () => {
     const originalRender = window.renderizarModuloRespaldos;
     if (typeof originalRender === "function") {
