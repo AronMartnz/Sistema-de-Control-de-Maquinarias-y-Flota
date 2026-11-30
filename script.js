@@ -4706,8 +4706,16 @@ window.addEventListener("focus",sincronizarEstadoCompartido);
         tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:24px; color:${isError ? "#b91c1c" : "#64748b"};">${esc(message)}</td></tr>`;
     }
 
-    function buildAuditQueryParams(isExport = false) {
+    function formatAuditRoleLabel(role, short = false) {
+        const r = String(role || "operador").toLowerCase().trim();
+        if (r === "admin") return short ? "Admin" : "Administrador";
+        if (r === "sistema") return short ? "Histórico" : "Histórico / Sistema";
+        return "Operador";
+    }
+
+    function buildAuditQueryParams(isExport = false, forceSync = false) {
         const params = new URLSearchParams();
+        if (forceSync) params.set("sync_history", "1");
         if (isExport) {
             params.set("export", "1");
             params.set("limit", "5000");
@@ -4805,8 +4813,10 @@ window.addEventListener("focus",sincronizarEstadoCompartido);
         const totalAll = Number(summary.total_all || 0);
         const adminCount = Number(summary.admin_count || 0);
         const opCount = Number(summary.operador_count || 0);
+        const sisCount = Number(summary.sistema_count || 0);
+        const sisTxt = sisCount > 0 ? ` · Histórico / Sistema: ${sisCount.toLocaleString("es-CL")}` : "";
         const lastTxt = summary.last_event_at ? ` · Último cambio: ${formatAuditDate(summary.last_event_at)}` : "";
-        el.textContent = `Total: ${totalAll.toLocaleString("es-CL")} · Rol Administrador: ${adminCount.toLocaleString("es-CL")} · Rol Operador: ${opCount.toLocaleString("es-CL")}${lastTxt}`;
+        el.textContent = `Total: ${totalAll.toLocaleString("es-CL")} · Rol Administrador: ${adminCount.toLocaleString("es-CL")} · Rol Operador: ${opCount.toLocaleString("es-CL")}${sisTxt}${lastTxt}`;
     }
 
     function renderAuditRows() {
@@ -4825,8 +4835,7 @@ window.addEventListener("focus",sincronizarEstadoCompartido);
             tbody.innerHTML = auditEvents.map((ev) => {
                 const actionCode = String(ev.action || "UPDATE").toUpperCase();
                 const actionText = actionLabels[actionCode] || actionCode;
-                const roleLower = String(ev.role || "operador").toLowerCase();
-                const roleLabel = roleLower === "admin" ? "Administrador" : "Operador";
+                const roleLabel = formatAuditRoleLabel(ev.role, false);
                 return `<tr>
                     <td>
                         <strong>${esc(ev.actor_name || ev.actor)}</strong>
@@ -4851,13 +4860,13 @@ window.addEventListener("focus",sincronizarEstadoCompartido);
         if (btnNext) btnNext.disabled = auditOffset + PAGE_SIZE >= auditTotal;
     }
 
-    window.cargarAuditoriaCambios = async function(resetPage = false) {
+    window.cargarAuditoriaCambios = async function(resetPage = false, forceSync = false) {
         if (resetPage) auditOffset = 0;
-        if (!byId("tbodyAuditoriaCambios") || auditBusy) return;
+        if (!byId("tbodyAuditoriaCambios") || auditBusy) return false;
         auditBusy = true;
-        setAuditMessage("Cargando registro de cambios…");
+        setAuditMessage(forceSync ? "Sincronizando historial guardado en cada módulo…" : "Cargando registro de cambios…");
         try {
-            const resp = await fetch("/api/audit?" + buildAuditQueryParams(false).toString(), {
+            const resp = await fetch("/api/audit?" + buildAuditQueryParams(false, forceSync).toString(), {
                 method: "GET",
                 credentials: "same-origin",
                 cache: "no-store"
@@ -4869,16 +4878,31 @@ window.addEventListener("focus",sincronizarEstadoCompartido);
             if (data.facets) {
                 populateSelectOptions(byId("filtroAuditoriaModulo"), data.facets.modules || [], "module_key", (m) => m.module_name || m.module_key, "Todos los módulos");
                 populateSelectOptions(byId("filtroAuditoriaUsuario"), data.facets.actors || [], "actor", (a) => {
-                    const r = String(a.role || "").toLowerCase() === "admin" ? "Admin" : "Operador";
+                    const r = formatAuditRoleLabel(a.role, true);
                     return `${a.actor_name || a.actor} (@${a.actor} · ${r})`;
                 }, "Todos los usuarios");
             }
             renderAuditSummary(data.summary);
             renderAuditRows();
+            return true;
         } catch (err) {
             setAuditMessage(err?.message || "No se pudo cargar la auditoría. Intenta nuevamente.", true);
+            return false;
         } finally {
             auditBusy = false;
+        }
+    };
+
+    window.sincronizarHistorialModulosAudit = async function() {
+        const btn = byId("btnSincronizarHistorialAudit");
+        if (btn) btn.disabled = true;
+        try {
+            const ok = await window.cargarAuditoriaCambios(true, true);
+            if (ok && typeof mostrarToast === "function") {
+                mostrarToast(`✓ Historial de módulos sincronizado (${auditTotal.toLocaleString("es-CL")} registros).`, "success");
+            }
+        } finally {
+            if (btn) btn.disabled = false;
         }
     };
 
@@ -4970,7 +4994,7 @@ window.addEventListener("focus",sincronizarEstadoCompartido);
                 const afterObj = ev.after && typeof ev.after === "object" ? ev.after : {};
                 const beforeSummary = fields.map((f) => `${f}: ${JSON.stringify(beforeObj[f] ?? null)}`).join(" | ");
                 const afterSummary = fields.map((f) => `${f}: ${JSON.stringify(afterObj[f] ?? null)}`).join(" | ");
-                const roleLabel = String(ev.role || "").toLowerCase() === "admin" ? "Administrador" : "Operador";
+                const roleLabel = formatAuditRoleLabel(ev.role, false);
                 return [
                     formatAuditDate(ev.created_at),
                     ev.actor_name || ev.actor,

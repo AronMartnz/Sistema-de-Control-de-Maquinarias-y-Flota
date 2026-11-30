@@ -1932,12 +1932,246 @@ app.get("/usuarios", (req, res) => {
 });
 
 
+const LOCAL_AUDIT_MODULE_NAMES: Record<string, string> = {
+    corssen_programa_v2: "Programa de mantención",
+    corssen_stock_v2: "Inventario de repuestos",
+    corssen_fichas_v2: "Fichas técnicas",
+    flota_vehiculos_v3: "Flota de vehículos",
+    flota_maquinarias_v3: "Maquinaria pesada",
+    flota_cargas: "Combustible y cargas",
+    flota_mantenciones_v3: "Gestión de mantenciones",
+    flota_inventario_v3: "Inventario de flota",
+    corssen_tambores_aceite_v2: "Tambores de aceite",
+    corssen_tambor_aceite_v1: "Tambor de aceite",
+    corssen_historial_aceite_v1: "Historial de aceite",
+    corssen_tanque_combustible_v1: "Estanque de combustible",
+    corssen_historial_recargas_comb_v1: "Historial de combustible",
+    corssen_kardex_v1: "Kardex de inventario"
+};
+
+function parseLocalAuditTs(rawDate: any, rawTime: any, fallback: number): number {
+    if (typeof rawDate === "number" && Number.isFinite(rawDate) && rawDate > 0) return rawDate;
+    if (typeof rawDate === "string") {
+        const s = rawDate.trim();
+        if (/^\d{10,13}$/.test(s)) return Number(s.length === 10 ? Number(s) * 1000 : s);
+        const dmy = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+        if (dmy) {
+            const t = Date.UTC(Number(dmy[3]), Number(dmy[2]) - 1, Number(dmy[1]), Number(dmy[4] || 12), Number(dmy[5] || 0), Number(dmy[6] || 0));
+            if (Number.isFinite(t)) return t;
+        }
+        const iso = Date.parse(s.includes(" ") && /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(s) ? s.replace(" ", "T") + "Z" : s);
+        if (Number.isFinite(iso)) return iso;
+    }
+    if (typeof rawTime === "number" && Number.isFinite(rawTime) && rawTime > 0) return rawTime;
+    return fallback;
+}
+
+function localAuditRecordId(item: any, idx: number): string {
+    if (item && typeof item === "object") {
+        for (const k of ["cod", "codigo", "id", "folioOT", "folio", "numeroMaquinaria", "numeroVehiculo", "patente", "placa", "codigoEquipo", "numeroSerie"]) {
+            const v = item[k];
+            if (v !== undefined && v !== null && String(v).trim()) return String(v).trim();
+        }
+    }
+    return String(idx);
+}
+
+function localAuditMap(key: string, value: any): Map<string, any> {
+    if (value === null || value === undefined) return new Map();
+    if (Array.isArray(value)) return new Map(value.map((item, idx) => [localAuditRecordId(item, idx), item]));
+    if (value && typeof value === "object") {
+        if (["corssen_fichas_v2", "corssen_tambores_aceite_v2"].includes(key)) return new Map(Object.entries(value));
+        return new Map([["registro_principal", value]]);
+    }
+    return new Map([["registro_principal", value]]);
+}
+
+function localAuditDiff(key: string, beforeVal: any, afterVal: any) {
+    const before = localAuditMap(key, beforeVal);
+    const after = localAuditMap(key, afterVal);
+    const out: any[] = [];
+    for (const id of new Set([...before.keys(), ...after.keys()])) {
+        const oldVal = before.get(id);
+        const newVal = after.get(id);
+        if (JSON.stringify(oldVal) === JSON.stringify(newVal)) continue;
+        const action = oldVal === undefined ? "CREATE" : newVal === undefined ? "DELETE" : "UPDATE";
+        const oldO = oldVal && typeof oldVal === "object" ? oldVal : { value: oldVal };
+        const newO = newVal && typeof newVal === "object" ? newVal : { value: newVal };
+        const fields = [...new Set([...Object.keys(oldO), ...Object.keys(newO)])].filter(f => JSON.stringify(oldO[f]) !== JSON.stringify(newO[f]));
+        out.push({ id, action, fields, before: oldVal === undefined ? null : oldVal, after: newVal === undefined ? null : newVal });
+    }
+    return out;
+}
+
+let localAuditHydratedOnce = false;
+function hidratarAuditLocalDesdeModulos(forceSync = false): any[] {
+    const existing = leerAuditLocal();
+    const hasHydrated = existing.some(e => typeof e?.id === "string" && (e.id.startsWith("hist:") || e.id.startsWith("bkp:")));
+    if (!forceSync && (localAuditHydratedOnce || hasHydrated)) return existing;
+
+    const usuarios = (leerUsuarios() || []).map((u: any) => ({
+        usuario: String(u.usuario || "").toLowerCase().trim(),
+        nombre: String(u.nombre || u.usuario || "").trim(),
+        rol: String(u.rol || "operador").toLowerCase().trim()
+    }));
+    const resolveActor = (raw: any) => {
+        const text = String(raw || "").trim();
+        const low = text.toLowerCase();
+        if (!low || low.includes("sistema") || low.includes("cron") || low.includes("automático") || low.includes("automatico")) {
+            return { actor: "sistema", actor_name: text || "Sistema / Histórico", role: "sistema" };
+        }
+        for (const u of usuarios) {
+            if (low === u.usuario || low === u.nombre.toLowerCase()) return { actor: u.usuario, actor_name: u.nombre || u.usuario, role: u.rol };
+        }
+        if (low.includes("alexis") || low.includes("aron") || low === "administrador" || low.includes("administrador general")) {
+            const adm = usuarios.find(u => u.usuario === "admin") || { usuario: "admin", nombre: text || "Administrador General", rol: "admin" };
+            return { actor: adm.usuario, actor_name: text || adm.nombre, role: adm.rol };
+        }
+        for (const u of usuarios) {
+            const first = u.nombre.toLowerCase().split(/\s+/)[0];
+            if (low.includes(u.usuario) || (first.length >= 4 && low.includes(first))) return { actor: u.usuario, actor_name: text || u.nombre, role: u.rol };
+        }
+        if (low.includes("rodrigo")) return { actor: "rodrigo", actor_name: text, role: "operador" };
+        if (low.includes("daniel")) return { actor: "daniel", actor_name: text, role: "admin" };
+        const slug = low.replace(/[^a-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "historial";
+        return { actor: slug, actor_name: text, role: "sistema" };
+    };
+
+    const byId = new Map<string, any>();
+    for (const item of existing) if (item?.id) byId.set(item.id, item);
+    const pushIfMissing = (id: string, actorInfo: any, key: string, recordId: string, action: string, fields: string[], beforeObj: any, afterObj: any, createdAt: number) => {
+        if (byId.has(id)) return;
+        byId.set(id, {
+            id,
+            actor: actorInfo.actor,
+            actor_name: actorInfo.actor_name,
+            role: actorInfo.role,
+            module_key: key,
+            module_name: LOCAL_AUDIT_MODULE_NAMES[key] || key,
+            record_id: String(recordId),
+            action,
+            changed_fields: fields || [],
+            before: beforeObj ?? null,
+            after: afterObj ?? null,
+            created_at: Number(createdAt) || Date.now()
+        });
+    };
+
+    const stateKeysList = Object.keys(LOCAL_AUDIT_MODULE_NAMES);
+    const hasKeys = (obj: any) => Boolean(obj && typeof obj === "object" && stateKeysList.some(k => obj[k] !== undefined));
+    const now = Date.now();
+    let prevData: any = null;
+    let lastBackupTs = 0;
+
+    try {
+        const indexPath = path.join(backupsDir, "historial_backups.json");
+        if (fs.existsSync(indexPath)) {
+            const metas = JSON.parse(fs.readFileSync(indexPath, "utf8"));
+            if (Array.isArray(metas)) {
+                const ordered = [...metas].sort((a: any, b: any) => (a.timestamp || 0) - (b.timestamp || 0)).slice(-50);
+                for (const meta of ordered) {
+                    const bPath = path.join(backupsDir, `${meta.id}.json`);
+                    if (!fs.existsSync(bPath)) continue;
+                    try {
+                        const snap = JSON.parse(fs.readFileSync(bPath, "utf8"));
+                        const curr = snap?.data && typeof snap.data === "object" ? snap.data : snap;
+                        if (!hasKeys(curr)) continue;
+                        const ts = Number(snap.timestamp || meta.timestamp) || now;
+                        lastBackupTs = Math.max(lastBackupTs, ts);
+                        if (prevData) {
+                            const actorInfo = resolveActor(snap.usuario || meta.usuario);
+                            for (const key of stateKeysList) {
+                                if (curr[key] === undefined) continue;
+                                for (const ch of localAuditDiff(key, prevData[key] ?? null, curr[key])) {
+                                    pushIfMissing(`bkp:${meta.id}:${key}:${ch.id}`, actorInfo, key, ch.id, ch.action, ch.fields, ch.before, ch.after, ts);
+                                }
+                            }
+                        }
+                        prevData = curr;
+                    } catch (_) {}
+                }
+            }
+        }
+    } catch (_) {}
+
+    const mergedState: Record<string, any> = prevData ? { ...prevData } : {};
+    const progLocal = leerPrograma();
+    if (Array.isArray(progLocal) && progLocal.length) mergedState.corssen_programa_v2 = progLocal;
+    const fichasLocal = leerFichas();
+    if (fichasLocal && Object.keys(fichasLocal).length) mergedState.corssen_fichas_v2 = fichasLocal;
+
+    for (const key of ["flota_mantenciones_v3", "flota_cargas", "corssen_kardex_v1", "corssen_historial_aceite_v1", "corssen_historial_recargas_comb_v1", "flota_inventario_v3"]) {
+        const list = mergedState[key];
+        if (!Array.isArray(list)) continue;
+        list.forEach((item: any, idx: number) => {
+            if (!item || typeof item !== "object") return;
+            const rid = localAuditRecordId(item, idx);
+            const ts = parseLocalAuditTs(item.fechaRegistro || item.timestamp || item.created_at || item.fecha, item.hora, lastBackupTs || now);
+            const actorInfo = resolveActor(item.usuario || item.responsable || item.tecnico || item.operador || item.conductor || item.mecanico || "");
+            pushIfMissing(`hist:${key}:${rid}`, actorInfo, key, rid, "CREATE", Object.keys(item), null, item, ts);
+        });
+    }
+
+    if (mergedState.corssen_fichas_v2 && typeof mergedState.corssen_fichas_v2 === "object") {
+        for (const [cod, ficha] of Object.entries<any>(mergedState.corssen_fichas_v2)) {
+            if (!ficha || typeof ficha !== "object") continue;
+            if (Array.isArray(ficha.historial)) {
+                ficha.historial.forEach((entry: any, idx: number) => {
+                    if (!entry || typeof entry !== "object") return;
+                    const ts = parseLocalAuditTs(entry.fechaRegistro || entry.timestamp || entry.fecha, entry.hora, lastBackupTs || now);
+                    const actorInfo = resolveActor(entry.usuario || entry.responsable || entry.tecnico || ficha.responsable || "");
+                    pushIfMissing(`hist:corssen_fichas_v2:${cod}:h:${idx}`, actorInfo, "corssen_fichas_v2", cod, "UPDATE", ["historial"], null, { equipo: ficha.nombre || cod, registroHistorial: entry }, ts);
+                });
+            }
+            if (ficha.actualizado_en) {
+                const ts = parseLocalAuditTs(ficha.actualizado_en, null, lastBackupTs || now);
+                pushIfMissing(`hist:corssen_fichas_v2:${cod}:d1`, resolveActor(ficha.responsable || ficha.usuario || ""), "corssen_fichas_v2", cod, "UPDATE", Object.keys(ficha), null, ficha, ts);
+            }
+        }
+    }
+
+    for (const key of ["corssen_programa_v2", "corssen_stock_v2", "flota_vehiculos_v3", "flota_maquinarias_v3"]) {
+        const list = mergedState[key];
+        if (!Array.isArray(list)) continue;
+        list.forEach((item: any, idx: number) => {
+            if (!item || typeof item !== "object") return;
+            const rawTs = item.actualizado_en || item.fechaActualizacion || item.fechaRegistro || item.fecha;
+            if (!rawTs) return;
+            const rid = localAuditRecordId(item, idx);
+            const ts = parseLocalAuditTs(rawTs, null, lastBackupTs || now);
+            pushIfMissing(`hist:${key}:${rid}`, resolveActor(item.usuario || item.responsable || ""), key, rid, "UPDATE", Object.keys(item), null, item, ts);
+        });
+    }
+
+    if (mergedState.corssen_tambores_aceite_v2 && typeof mergedState.corssen_tambores_aceite_v2 === "object") {
+        for (const [did, drum] of Object.entries<any>(mergedState.corssen_tambores_aceite_v2)) {
+            if (!drum || typeof drum !== "object") continue;
+            const rawTs = drum.actualizado_en || drum.fechaUltimaRecarga || drum.fechaApertura;
+            if (!rawTs) continue;
+            pushIfMissing(`hist:corssen_tambores_aceite_v2:${did}`, resolveActor(drum.responsable || drum.usuario || ""), "corssen_tambores_aceite_v2", did, "CREATE", Object.keys(drum), null, drum, parseLocalAuditTs(rawTs, null, lastBackupTs || now));
+        }
+    }
+
+    const tank = mergedState.corssen_tanque_combustible_v1;
+    if (tank && typeof tank === "object" && (tank.fechaUltimaRecarga || tank.actualizado_en)) {
+        pushIfMissing("hist:corssen_tanque_combustible_v1:principal", resolveActor(tank.responsable || ""), "corssen_tanque_combustible_v1", "registro_principal", "UPDATE", Object.keys(tank), null, tank, parseLocalAuditTs(tank.actualizado_en || tank.fechaUltimaRecarga, null, lastBackupTs || now));
+    }
+
+    const merged = [...byId.values()].sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0)).slice(0, 5000);
+    try {
+        fs.mkdirSync(path.dirname(auditFilePath), { recursive: true });
+        fs.writeFileSync(auditFilePath, JSON.stringify(merged, null, 2), "utf8");
+    } catch (_) {}
+    localAuditHydratedOnce = true;
+    return merged;
+}
+
 app.get("/api/audit", (req, res) => {
     const usuarioHeader = String(req.headers["x-usuario"] || "").toLowerCase().trim();
     if (usuarioHeader !== "admin") {
         return res.status(403).json({ error: "Acceso exclusivo del administrador general" });
     }
-    const all = leerAuditLocal();
+    const all = hidratarAuditLocalDesdeModulos(req.query.sync_history === "1");
     const q = String(req.query.q || "").trim().toLowerCase();
     const role = String(req.query.role || "").trim().toLowerCase();
     const moduleKey = String(req.query.module || "").trim();
@@ -1964,7 +2198,8 @@ app.get("/api/audit", (req, res) => {
     const offset = isExport ? 0 : Math.max(0, Number(req.query.offset) || 0);
     const adminCount = all.filter(e => String(e.role || "").toLowerCase() === "admin").length;
     const opCount = all.filter(e => String(e.role || "").toLowerCase() === "operador").length;
-    const modMap = new Map<string, any>();
+    const sisCount = all.filter(e => String(e.role || "").toLowerCase() === "sistema").length;
+    const modMap = new Map<string, any>(Object.entries(LOCAL_AUDIT_MODULE_NAMES).map(([k, v]) => [k, { module_key: k, module_name: v }]));
     const actMap = new Map<string, any>();
     for (const e of all) {
         if (e.module_key && !modMap.has(e.module_key)) modMap.set(e.module_key, { module_key: e.module_key, module_name: e.module_name });
@@ -1977,6 +2212,7 @@ app.get("/api/audit", (req, res) => {
             total_all: all.length,
             admin_count: adminCount,
             operador_count: opCount,
+            sistema_count: sisCount,
             last_event_at: all[0]?.created_at || null
         },
         facets: {

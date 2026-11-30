@@ -58,9 +58,225 @@ function auditInsertStatements(db,key,beforeValue,afterValue,user,createdAt,expe
   change.before===null?null:JSON.stringify(change.before),change.after===null?null:JSON.stringify(change.after),createdAt,key,expectedVersion,encoded
  ));
 }
-async function handleAuditGet(request,db){
+function parseAuditTimestamp(rawDate,rawTime,fallback){
+ if(typeof rawDate==='number'&&Number.isFinite(rawDate)&&rawDate>0)return rawDate;
+ if(typeof rawDate==='string'){
+  const s=rawDate.trim();
+  if(/^\d{10,13}$/.test(s))return Number(s.length===10?Number(s)*1000:s);
+  const dmy=s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+  if(dmy){
+   const[,dd,mm,yyyy,hh,mi,ss]=dmy;
+   const t=Date.UTC(Number(yyyy),Number(mm)-1,Number(dd),Number(hh||12),Number(mi||0),Number(ss||0));
+   if(Number.isFinite(t))return t;
+  }
+  const iso=Date.parse(s.includes(' ')&&/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(s)?s.replace(' ','T')+'Z':s);
+  if(Number.isFinite(iso))return iso;
+ }
+ if(typeof rawTime==='number'&&Number.isFinite(rawTime)&&rawTime>0)return rawTime;
+ return fallback;
+}
+function buildUserResolver(userRows){
+ const list=(userRows||[]).map(u=>({usuario:String(u.usuario||'').toLowerCase().trim(),nombre:String(u.nombre||u.usuario||'').trim(),rol:String(u.rol||'operador').toLowerCase().trim()}));
+ return raw=>{
+  const text=String(raw||'').trim(),low=text.toLowerCase();
+  if(!low||low.includes('sistema')||low.includes('cron')||low.includes('automático')||low.includes('automatico')){
+   return {actor:'sistema',actor_name:text||'Sistema / Histórico',role:'sistema'};
+  }
+  for(const u of list){
+   if(low===u.usuario||low===u.nombre.toLowerCase())return {actor:u.usuario,actor_name:u.nombre||u.usuario,role:u.rol};
+  }
+  if(low.includes('alexis')||low.includes('aron')||low==='administrador'||low.includes('administrador general')){
+   const adm=list.find(u=>u.usuario==='admin')||{usuario:'admin',nombre:text||'Administrador General',rol:'admin'};
+   return {actor:adm.usuario,actor_name:text||adm.nombre,role:adm.rol};
+  }
+  for(const u of list){
+   const first=u.nombre.toLowerCase().split(/\s+/)[0];
+   if(low.includes(u.usuario)||(first.length>=4&&low.includes(first)))return {actor:u.usuario,actor_name:text||u.nombre,role:u.rol};
+  }
+  if(low.includes('rodrigo'))return {actor:'rodrigo',actor_name:text,role:'operador'};
+  if(low.includes('daniel'))return {actor:'daniel',actor_name:text,role:'admin'};
+  const slug=low.replace(/[^a-z0-9._-]+/g,'_').replace(/^_+|_+$/g,'').slice(0,40)||'historial';
+  return {actor:slug,actor_name:text,role:'sistema'};
+ };
+}
+function auditIgnoreStatement(db,id,actorInfo,key,recordId,action,fields,beforeObj,afterObj,createdAt){
+ return db.prepare('INSERT OR IGNORE INTO corssen_audit_log (id,actor,actor_name,role,module_key,module_name,record_id,action,changed_fields_json,before_json,after_json,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').bind(
+  id,actorInfo.actor,actorInfo.actor_name,actorInfo.role,key,AUDIT_MODULE_NAMES[key]||key,String(recordId),action,
+  JSON.stringify(fields||[]),beforeObj===null||beforeObj===undefined?null:JSON.stringify(beforeObj),
+  afterObj===null||afterObj===undefined?null:JSON.stringify(afterObj),Number(createdAt)||Date.now()
+ );
+}
+async function ensureLiveStateInitialized(db){
+ await db.prepare('CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1)').run();
+ await db.prepare('CREATE TABLE IF NOT EXISTS app_state_meta (id TEXT PRIMARY KEY)').run();
+ if(!await db.prepare("SELECT id FROM app_state_meta WHERE id='initialized'").first()){
+  const row=await db.prepare('SELECT data_json FROM corssen_backups ORDER BY timestamp DESC LIMIT 1').first().catch(()=>null);
+  const data=row?.data_json?JSON.parse(row.data_json):{};
+  const {results:program}=await db.prepare('SELECT * FROM corssen_programa').all().catch(()=>({results:[]}));
+  if(program.length){const items=new Map((data.corssen_programa_v2||[]).map(p=>[String(p.cod).toUpperCase(),p]));for(const row of program)items.set(String(row.cod).toUpperCase(),{...items.get(String(row.cod).toUpperCase()),...row});data.corssen_programa_v2=[...items.values()];}
+  const {results:sheets}=await db.prepare('SELECT * FROM corssen_fichas').all().catch(()=>({results:[]}));
+  if(sheets.length){data.corssen_fichas_v2={...(data.corssen_fichas_v2||{})};for(const row of sheets){const details=row.especificaciones_json?JSON.parse(row.especificaciones_json):{};data.corssen_fichas_v2[row.cod]={...data.corssen_fichas_v2[row.cod],...details,codigo:row.cod,nombre:row.equipo||details.nombre||row.cod,filtros:row.filtros_json?JSON.parse(row.filtros_json):(details.filtros||[])};}}
+  for(const key of stateKeys)if(data[key]!==undefined)await db.prepare('INSERT OR IGNORE INTO app_state(key,value) VALUES(?,?)').bind(key,JSON.stringify(data[key])).run();
+  await db.prepare("INSERT OR IGNORE INTO app_state_meta(id) VALUES('initialized')").run();
+ }
+}
+async function hydrateAuditHistory(db,env,forceSync=false){
+ await ensureLiveStateInitialized(db);
  await ensureAuditLog(db);
- const params=new URL(request.url).searchParams,where=[],values=[];
+ if(!forceSync && await db.prepare("SELECT id FROM app_state_meta WHERE id='audit_hydrated_v2'").first())return;
+ const {results:userRows}=await db.prepare('SELECT usuario,nombre,rol FROM usuarios').all().catch(()=>({results:[]}));
+ const resolveActor=buildUserResolver(userRows);
+ const pending=[];
+ const now=Date.now();
+ const hasStateKeys=obj=>Boolean(obj&&typeof obj==='object'&&stateKeys.some(k=>obj[k]!==undefined));
+ // 1. Reconstruct chronological diffs across real cloud backups (D1 + KV fallback), skipping empty cron/test snapshots.
+ const {results:d1BackupsRaw}=await db.prepare("SELECT id,timestamp,usuario,motivo FROM corssen_backups WHERE length(COALESCE(data_json,''))>200 ORDER BY timestamp DESC LIMIT 50").all().catch(()=>({results:[]}));
+ const d1Backups=[...(d1BackupsRaw||[])].reverse();
+ let prevBackupData=null,lastBackupTs=0;
+ for(const meta of d1Backups){
+  const fullRow=await db.prepare('SELECT data_json FROM corssen_backups WHERE id=?').bind(meta.id).first().catch(()=>null);
+  if(!fullRow?.data_json)continue;
+  let parsed=null;try{parsed=JSON.parse(fullRow.data_json);}catch(_){continue;}
+  const currData=(parsed&&parsed.data&&typeof parsed.data==='object'&&!hasStateKeys(parsed))?parsed.data:parsed;
+  if(!hasStateKeys(currData))continue;
+  const ts=Number(meta.timestamp)||now;
+  lastBackupTs=Math.max(lastBackupTs,ts);
+  if(prevBackupData){
+   const actorInfo=resolveActor(meta.usuario);
+   for(const key of stateKeys){
+    if(currData[key]===undefined)continue;
+    for(const change of auditDiff(key,prevBackupData[key]??null,currData[key])){
+     pending.push(auditIgnoreStatement(db,`bkp:${meta.id}:${key}:${change.id}`,actorInfo,key,change.id,change.action,change.fields,change.before,change.after,ts));
+    }
+   }
+  }
+  prevBackupData=currData;
+ }
+ if(!prevBackupData && env?.CORSSEN_STORAGE){
+  try{
+   const kvHist=await env.CORSSEN_STORAGE.get('corssen_backups_historial','json');
+   const metas=Array.isArray(kvHist)?[...kvHist].sort((a,b)=>(a.timestamp||0)-(b.timestamp||0)).slice(-30):[];
+   for(const meta of metas){
+    const snap=await env.CORSSEN_STORAGE.get(`backup_${meta.id}`,'json');
+    const currData=snap?.data||snap;
+    if(!hasStateKeys(currData))continue;
+    const ts=Number(snap.timestamp||meta.timestamp)||now;
+    lastBackupTs=Math.max(lastBackupTs,ts);
+    if(prevBackupData){
+     const actorInfo=resolveActor(snap.usuario||meta.usuario);
+     for(const key of stateKeys){
+      if(currData[key]===undefined)continue;
+      for(const change of auditDiff(key,prevBackupData[key]??null,currData[key])){
+       pending.push(auditIgnoreStatement(db,`kv:${meta.id}:${key}:${change.id}`,actorInfo,key,change.id,change.action,change.fields,change.before,change.after,ts));
+      }
+     }
+    }
+    prevBackupData=currData;
+   }
+  }catch(_){}
+ }
+ // 2. Reflect every saved historical entry inside each operational module in app_state and D1 tables.
+ const {results:stateRows}=await db.prepare('SELECT key,value FROM app_state').all().catch(()=>({results:[]}));
+ const stateMap=new Map();
+ for(const r of (stateRows||[])){try{stateMap.set(r.key,JSON.parse(r.value));}catch(_){}}
+ const eventListKeys=['flota_mantenciones_v3','flota_cargas','corssen_kardex_v1','corssen_historial_aceite_v1','corssen_historial_recargas_comb_v1','flota_inventario_v3'];
+ for(const key of eventListKeys){
+  const list=stateMap.get(key);
+  if(!Array.isArray(list))continue;
+  list.forEach((item,index)=>{
+   if(!item||typeof item!=='object')return;
+   const rid=auditRecordId(item,index);
+   const ts=parseAuditTimestamp(item.fechaRegistro||item.timestamp||item.created_at||item.fecha,item.hora,lastBackupTs||now);
+   const rawActor=item.usuario||item.responsable||item.tecnico||item.operador||item.conductor||item.mecanico||'';
+   const actorInfo=resolveActor(rawActor);
+   pending.push(auditIgnoreStatement(db,`hist:${key}:${rid}`,actorInfo,key,rid,'CREATE',Object.keys(item),null,item,ts));
+  });
+ }
+ // Technical sheets (.historial entries + actualizado_en)
+ const {results:d1Sheets}=await db.prepare('SELECT cod,actualizado_en FROM corssen_fichas').all().catch(()=>({results:[]}));
+ const sheetTsMap=new Map((d1Sheets||[]).map(r=>[String(r.cod||'').toUpperCase(),r.actualizado_en]));
+ const fichas=stateMap.get('corssen_fichas_v2');
+ if(fichas&&typeof fichas==='object'&&!Array.isArray(fichas)){
+  for(const [cod,ficha] of Object.entries(fichas)){
+   if(!ficha||typeof ficha!=='object')continue;
+   if(Array.isArray(ficha.historial)){
+    ficha.historial.forEach((entry,idx)=>{
+     if(!entry||typeof entry!=='object')return;
+     const ts=parseAuditTimestamp(entry.fechaRegistro||entry.timestamp||entry.fecha,entry.hora,lastBackupTs||now);
+     const actorInfo=resolveActor(entry.usuario||entry.responsable||entry.tecnico||ficha.responsable||'');
+     pending.push(auditIgnoreStatement(db,`hist:corssen_fichas_v2:${cod}:h:${idx}`,actorInfo,'corssen_fichas_v2',cod,'UPDATE',['historial'],null,{equipo:ficha.nombre||cod,registroHistorial:entry},ts));
+    });
+   }
+   const rawTs=ficha.actualizado_en||sheetTsMap.get(String(cod).toUpperCase());
+   if(rawTs){
+    const ts=parseAuditTimestamp(rawTs,null,lastBackupTs||now);
+    const actorInfo=resolveActor(ficha.responsable||ficha.usuario||'');
+    pending.push(auditIgnoreStatement(db,`hist:corssen_fichas_v2:${cod}:d1`,actorInfo,'corssen_fichas_v2',cod,'UPDATE',Object.keys(ficha),null,ficha,ts));
+   }
+  }
+ }
+ // Maintenance program, stock, vehicles, machinery, oil drums & fuel tank with saved timestamps
+ const {results:d1Prog}=await db.prepare('SELECT cod,actualizado_en,responsable FROM corssen_programa').all().catch(()=>({results:[]}));
+ const progD1Map=new Map((d1Prog||[]).map(r=>[String(r.cod||'').toUpperCase(),r]));
+ const progList=stateMap.get('corssen_programa_v2');
+ if(Array.isArray(progList)){
+  progList.forEach((item,idx)=>{
+   if(!item||typeof item!=='object')return;
+   const rid=auditRecordId(item,idx);
+   const d1Meta=progD1Map.get(rid.toUpperCase());
+   const rawTs=item.actualizado_en||item.fechaActualizacion||item.fechaRegistro||item.fecha||d1Meta?.actualizado_en;
+   if(!rawTs)return;
+   const ts=parseAuditTimestamp(rawTs,null,lastBackupTs||now);
+   const actorInfo=resolveActor(item.usuario||item.responsable||d1Meta?.responsable||'');
+   pending.push(auditIgnoreStatement(db,`hist:corssen_programa_v2:${rid}`,actorInfo,'corssen_programa_v2',rid,'UPDATE',Object.keys(item),null,item,ts));
+  });
+ }
+ for(const key of ['corssen_stock_v2','flota_vehiculos_v3','flota_maquinarias_v3']){
+  const list=stateMap.get(key);
+  if(!Array.isArray(list))continue;
+  list.forEach((item,idx)=>{
+   if(!item||typeof item!=='object')return;
+   const rawTs=item.actualizado_en||item.fechaActualizacion||item.fechaRegistro||item.fecha;
+   if(!rawTs)return;
+   const rid=auditRecordId(item,idx);
+   const ts=parseAuditTimestamp(rawTs,null,lastBackupTs||now);
+   const actorInfo=resolveActor(item.usuario||item.responsable||'');
+   pending.push(auditIgnoreStatement(db,`hist:${key}:${rid}`,actorInfo,key,rid,'UPDATE',Object.keys(item),null,item,ts));
+  });
+ }
+ const drums=stateMap.get('corssen_tambores_aceite_v2');
+ if(drums&&typeof drums==='object'&&!Array.isArray(drums)){
+  for(const [did,drum] of Object.entries(drums)){
+   if(!drum||typeof drum!=='object')continue;
+   const rawTs=drum.actualizado_en||drum.fechaUltimaRecarga||drum.fechaApertura;
+   if(!rawTs)continue;
+   const ts=parseAuditTimestamp(rawTs,null,lastBackupTs||now);
+   pending.push(auditIgnoreStatement(db,`hist:corssen_tambores_aceite_v2:${did}`,resolveActor(drum.responsable||drum.usuario||''),'corssen_tambores_aceite_v2',did,'CREATE',Object.keys(drum),null,drum,ts));
+  }
+ }
+ const tank=stateMap.get('corssen_tanque_combustible_v1');
+ if(tank&&typeof tank==='object'&&(tank.fechaUltimaRecarga||tank.actualizado_en)){
+  const ts=parseAuditTimestamp(tank.actualizado_en||tank.fechaUltimaRecarga,null,lastBackupTs||now);
+  pending.push(auditIgnoreStatement(db,'hist:corssen_tanque_combustible_v1:principal',resolveActor(tank.responsable||''),'corssen_tanque_combustible_v1','registro_principal','UPDATE',Object.keys(tank),null,tank,ts));
+ }
+ // 3. Also reflect unsnapshotted differences between latest backup and live app_state if not already audited live.
+ if(prevBackupData){
+  const {results:liveRows}=await db.prepare("SELECT DISTINCT module_key, record_id FROM corssen_audit_log WHERE created_at>=? AND id NOT LIKE 'hist:%' AND id NOT LIKE 'bkp:%' AND id NOT LIKE 'kv:%' AND id NOT LIKE 'sync:%'").bind(lastBackupTs||0).all().catch(()=>({results:[]}));
+  const liveAudited=new Set((liveRows||[]).map(r=>`${r.module_key}::${r.record_id}`));
+  for(const [key,liveVal] of stateMap.entries()){
+   for(const change of auditDiff(key,prevBackupData[key]??null,liveVal)){
+    if(liveAudited.has(`${key}::${change.id}`))continue;
+    pending.push(auditIgnoreStatement(db,`sync:${key}:${change.id}`,{actor:'sistema',actor_name:'Estado actual del módulo',role:'sistema'},key,change.id,change.action,change.fields,change.before,change.after,now));
+   }
+  }
+ }
+ for(let i=0;i<pending.length;i+=60)await db.batch(pending.slice(i,i+60));
+ await db.prepare("INSERT OR IGNORE INTO app_state_meta(id) VALUES('audit_hydrated_v2')").run();
+}
+async function handleAuditGet(request,db,env){
+ const params=new URL(request.url).searchParams;
+ await hydrateAuditHistory(db,env,params.get('sync_history')==='1');
+ const where=[],values=[];
  const moduleKey=params.get('module'),actor=params.get('actor'),role=params.get('role'),action=params.get('action'),recordId=params.get('record_id'),q=params.get('q');
  if(moduleKey){where.push('module_key=?');values.push(moduleKey);}
  if(actor){where.push('lower(actor)=?');values.push(String(actor).toLowerCase().trim());}
@@ -82,7 +298,7 @@ async function handleAuditGet(request,db){
  const [rows,total,summaryRow,modFacets,actorFacets]=await Promise.all([
   db.prepare('SELECT id,actor,actor_name,role,module_key,module_name,record_id,action,changed_fields_json,before_json,after_json,created_at FROM corssen_audit_log'+clause+' ORDER BY created_at DESC LIMIT ? OFFSET ?').bind(...values,limit,offset).all(),
   db.prepare('SELECT COUNT(*) AS total FROM corssen_audit_log'+clause).bind(...values).first(),
-  db.prepare("SELECT COUNT(*) AS total_all, SUM(CASE WHEN lower(COALESCE(role,''))='admin' THEN 1 ELSE 0 END) AS admin_count, SUM(CASE WHEN lower(COALESCE(role,''))='operador' THEN 1 ELSE 0 END) AS operador_count, MAX(created_at) AS last_event_at FROM corssen_audit_log").first(),
+  db.prepare("SELECT COUNT(*) AS total_all, SUM(CASE WHEN lower(COALESCE(role,''))='admin' THEN 1 ELSE 0 END) AS admin_count, SUM(CASE WHEN lower(COALESCE(role,''))='operador' THEN 1 ELSE 0 END) AS operador_count, SUM(CASE WHEN lower(COALESCE(role,''))='sistema' THEN 1 ELSE 0 END) AS sistema_count, MAX(created_at) AS last_event_at FROM corssen_audit_log").first(),
   db.prepare('SELECT DISTINCT module_key, module_name FROM corssen_audit_log ORDER BY module_name ASC').all(),
   db.prepare("SELECT actor, MAX(COALESCE(actor_name, actor)) AS actor_name, MAX(lower(COALESCE(role,'operador'))) AS role FROM corssen_audit_log GROUP BY lower(actor) ORDER BY actor_name ASC").all()
  ]);
@@ -96,6 +312,7 @@ async function handleAuditGet(request,db){
    total_all:Number(summaryRow?.total_all||0),
    admin_count:Number(summaryRow?.admin_count||0),
    operador_count:Number(summaryRow?.operador_count||0),
+   sistema_count:Number(summaryRow?.sistema_count||0),
    last_event_at:summaryRow?.last_event_at||null
   },
   facets:{
@@ -155,7 +372,7 @@ export async function secureFetch(request,env,ctx,app){
   if(path==='/api/audit'){
    if(!general)return json({error:'Acceso exclusivo del administrador general'},403);
    if(request.method!=='GET')return json({error:'Método no permitido'},405);
-   return await handleAuditGet(request,db);
+   return await handleAuditGet(request,db,env);
   }
   if(path==='/api/usuarios/claves' && !general)return json({error:'Acceso exclusivo del administrador general'},403);
   const ownAvatar=path==='/api/perfil/avatar'||path===`/api/usuarios/${encodeURIComponent(user.usuario)}/avatar`;
@@ -178,20 +395,7 @@ export async function secureFetch(request,env,ctx,app){
  }
 }
 async function liveState(request,db,user){
- await db.prepare('CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1)').run();
- // Initialize from a durable backup once, never from a browser's default dataset.
- await db.prepare('CREATE TABLE IF NOT EXISTS app_state_meta (id TEXT PRIMARY KEY)').run();
- if(!await db.prepare("SELECT id FROM app_state_meta WHERE id='initialized'").first()){
-  const row=await db.prepare('SELECT data_json FROM corssen_backups ORDER BY timestamp DESC LIMIT 1').first();
-  const data=row?.data_json?JSON.parse(row.data_json):{};
-  // Preserve more recent individual equipment edits when initializing live state.
-  const {results:program}=await db.prepare('SELECT * FROM corssen_programa').all();
-  if(program.length){const items=new Map((data.corssen_programa_v2||[]).map(p=>[String(p.cod).toUpperCase(),p]));for(const row of program)items.set(String(row.cod).toUpperCase(),{...items.get(String(row.cod).toUpperCase()),...row});data.corssen_programa_v2=[...items.values()];}
-  const {results:sheets}=await db.prepare('SELECT * FROM corssen_fichas').all();
-  if(sheets.length){data.corssen_fichas_v2={...(data.corssen_fichas_v2||{})};for(const row of sheets){const details=row.especificaciones_json?JSON.parse(row.especificaciones_json):{};data.corssen_fichas_v2[row.cod]={...data.corssen_fichas_v2[row.cod],...details,codigo:row.cod,nombre:row.equipo||details.nombre||row.cod,filtros:row.filtros_json?JSON.parse(row.filtros_json):(details.filtros||[])};}}
-  for(const key of stateKeys)if(data[key]!==undefined)await db.prepare('INSERT OR IGNORE INTO app_state(key,value) VALUES(?,?)').bind(key,JSON.stringify(data[key])).run();
-  await db.prepare("INSERT OR IGNORE INTO app_state_meta(id) VALUES('initialized')").run();
- }
+ await ensureLiveStateInitialized(db);
  if(request.method==='GET'){const {results}=await db.prepare('SELECT key,value,version FROM app_state').all();return json({ok:true,user:{usuario:user.usuario,nombre:user.nombre,rol:user.rol},entries:results.map(r=>({key:r.key,value:JSON.parse(r.value),version:r.version}))});}
  if(request.method!=='PUT')return json({error:'Método no permitido'},405);
  await ensureAuditLog(db);

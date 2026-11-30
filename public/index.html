@@ -2150,6 +2150,7 @@
                         </div>
                         <div class="audit-header-actions">
                             <button type="button" class="btn-secundario" onclick="cargarAuditoriaCambios(true)" title="Recargar historial desde el servidor">↻ Actualizar</button>
+                            <button type="button" class="btn-secundario" id="btnSincronizarHistorialAudit" onclick="sincronizarHistorialModulosAudit()" title="Incorporar registros históricos guardados en cada módulo y respaldo">🔄 Sincronizar Historial</button>
                             <button type="button" class="btn-primario" id="btnRespaldarAuditoriaJSON" onclick="respaldarAuditoriaJSON()" title="Descargar respaldo completo del registro de cambios en formato JSON">💾 Respaldar Cambios (.JSON)</button>
                             <button type="button" class="btn-secundario" id="btnExportarAuditoriaCSV" onclick="exportarAuditoriaCSV()" title="Exportar historial a planilla compatible con Excel (.CSV)">📊 Exportar Excel (.CSV)</button>
                         </div>
@@ -2160,6 +2161,7 @@
                             <option value="">Todos los roles</option>
                             <option value="admin">Rol Administrador (admin)</option>
                             <option value="operador">Rol Operador (operador)</option>
+                            <option value="sistema">Histórico / Sistema</option>
                         </select>
                         <select id="filtroAuditoriaModulo" onchange="cargarAuditoriaCambios(true)" aria-label="Filtrar por módulo" class="audit-select">
                             <option value="">Todos los módulos</option>

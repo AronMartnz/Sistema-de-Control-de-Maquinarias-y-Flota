@@ -196,3 +196,64 @@ test('audit log captures changes from both admin and operator roles per module a
  assert.equal(rodrigoProg.events[0].actor_name,'Rodrigo O.');
  assert.ok(rodrigoProg.events[0].changed_fields.includes('horometro'));
 });
+
+test('audit log retroactively reflects pre-existing module history and backup diffs without duplicating on sync_history=1',async()=>{
+ const {sql,call,login}=setup();
+ sql.prepare("INSERT OR REPLACE INTO usuarios(usuario,password,nombre,rol,estado) VALUES(?,?,?,?,?)")
+  .run('rodrigo.o',sql.prepare("SELECT password FROM usuarios WHERE usuario='operador'").get().password,'Rodrigo O.','operador','activo');
+ sql.exec(`
+  CREATE TABLE IF NOT EXISTS corssen_backups (id TEXT PRIMARY KEY, fecha TEXT, hora TEXT, timestamp INTEGER, motivo TEXT, tipo TEXT, usuario TEXT, data_json TEXT);
+  CREATE TABLE IF NOT EXISTS corssen_programa (cod TEXT PRIMARY KEY, equipo TEXT, estado TEXT, responsable TEXT, actualizado_en TEXT);
+  CREATE TABLE IF NOT EXISTS corssen_fichas (cod TEXT PRIMARY KEY, equipo TEXT, especificaciones_json TEXT, filtros_json TEXT, actualizado_en TEXT);
+ `);
+ const snap1={
+  corssen_programa_v2:[{cod:'GPC-01',equipo:'Grúa Kalmar',horometro:'4000',responsable:'Rodrigo O.'}],
+  corssen_stock_v2:[{id:'FIL-10',detalle:'Filtro Hidráulico',stock:5}],
+  flota_mantenciones_v3:[{id:'OT-100',codigoEquipo:'GPC-01',fecha:'15-03-2026',tecnico:'Rodrigo O.',descripcion:'Cambio aceite'}],
+  flota_cargas:[{id:'CARGA-10',fecha:'2026-03-16',patente:'GPC-01',conductor:'Daniel',litros:90}],
+  corssen_kardex_v1:[{id:'KDX-10',fecha:'17-03-2026',usuario:'admin',detalle:'Ingreso stock'}],
+  corssen_historial_aceite_v1:[{id:'ACE-10',fecha:'18-03-2026',tecnico:'operador',litros:19}],
+  corssen_fichas_v2:{
+   'GPC-01':{nombre:'Grúa Kalmar',responsable:'Rodrigo O.',historial:[{fecha:'28-05-2023',horometro:'3900',descripcion:'Engrase general',tecnico:'Rodrigo O.'}]}
+  },
+  corssen_tambores_aceite_v2:{
+   tambor1:{id:'tambor1',nombre:'Aceite 15W40',fechaApertura:'2026-03-01',responsable:'admin'}
+  }
+ };
+ const snap2={
+  ...snap1,
+  corssen_stock_v2:[{id:'FIL-10',detalle:'Filtro Hidráulico',stock:8}]
+ };
+ sql.prepare('INSERT INTO corssen_backups(id,fecha,hora,timestamp,motivo,tipo,usuario,data_json) VALUES(?,?,?,?,?,?,?,?)')
+  .run('BKP-1','15-03-2026','10:00',1773568800000,'Base inicial','MANUAL','admin',JSON.stringify(snap1));
+ sql.prepare('INSERT INTO corssen_backups(id,fecha,hora,timestamp,motivo,tipo,usuario,data_json) VALUES(?,?,?,?,?,?,?,?)')
+  .run('BKP-CRON-EMPTY','16-03-2026','10:00',1773655200000,'Cron vacío','CRON_AUTOMATICO','Cloudflare Cron Trigger',JSON.stringify({}));
+ sql.prepare('INSERT INTO corssen_backups(id,fecha,hora,timestamp,motivo,tipo,usuario,data_json) VALUES(?,?,?,?,?,?,?,?)')
+  .run('BKP-2','19-03-2026','11:00',1773918000000,'Ajuste inventario','MANUAL','daniel',JSON.stringify(snap2));
+ sql.prepare('INSERT OR REPLACE INTO corssen_programa(cod,equipo,cat,estado,responsable,actualizado_en) VALUES(?,?,?,?,?,?)')
+  .run('GPC-01','Grúa Kalmar','GRÚAS','Operativo','Rodrigo O.','2026-03-20T14:30:00Z');
+
+ const admin=await login('admin');
+ const firstRes=await call('/api/audit?export=1','GET',undefined,admin);
+ assert.equal(firstRes.status,200);
+ const first=await firstRes.json();
+ assert.equal(first.ok,true);
+ assert.ok(first.events.some(e=>e.module_key==='corssen_stock_v2'&&e.record_id==='FIL-10'&&e.actor==='daniel'&&e.role==='admin'));
+ assert.ok(first.events.some(e=>e.module_key==='flota_mantenciones_v3'&&e.record_id==='OT-100'&&e.actor==='rodrigo.o'&&e.role==='operador'));
+ assert.ok(first.events.some(e=>e.module_key==='flota_cargas'&&e.record_id==='CARGA-10'&&e.actor==='daniel'&&e.role==='admin'));
+ assert.ok(first.events.some(e=>e.module_key==='corssen_kardex_v1'&&e.record_id==='KDX-10'&&e.actor==='admin'));
+ assert.ok(first.events.some(e=>e.module_key==='corssen_historial_aceite_v1'&&e.record_id==='ACE-10'&&e.actor==='operador'));
+ assert.ok(first.events.some(e=>e.module_key==='corssen_fichas_v2'&&e.record_id==='GPC-01'&&e.actor==='rodrigo.o'));
+ assert.ok(first.events.some(e=>e.module_key==='corssen_programa_v2'&&e.record_id==='GPC-01'&&e.actor==='rodrigo.o'));
+ assert.ok(first.events.some(e=>e.module_key==='corssen_tambores_aceite_v2'&&e.record_id==='tambor1'&&e.actor==='admin'));
+ assert.equal(first.events.some(e=>e.id.startsWith('bkp:BKP-2:corssen_programa_v2:')),false);
+
+ const syncRes=await call('/api/audit?sync_history=1&export=1','GET',undefined,admin);
+ assert.equal(syncRes.status,200);
+ const synced=await syncRes.json();
+ assert.equal(synced.total,first.total);
+
+ const sysOnly=await(await call('/api/audit?role=sistema','GET',undefined,admin)).json();
+ assert.equal(sysOnly.ok,true);
+ assert.ok(Number.isFinite(sysOnly.summary.sistema_count));
+});
