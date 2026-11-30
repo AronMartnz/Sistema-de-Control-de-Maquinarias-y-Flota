@@ -1946,23 +1946,43 @@ const LOCAL_AUDIT_MODULE_NAMES: Record<string, string> = {
     corssen_historial_aceite_v1: "Historial de aceite",
     corssen_tanque_combustible_v1: "Estanque de combustible",
     corssen_historial_recargas_comb_v1: "Historial de combustible",
-    corssen_kardex_v1: "Kardex de inventario"
+    corssen_kardex_v1: "Kardex de inventario",
+    corssen_backups: "Respaldos en la nube",
+    soporte_chat: "Soporte interno",
+    usuarios: "Gestión de usuarios",
+    corssen_config_mantenimiento: "Ventana de mantención"
 };
 
+function parseLocalTimeParts(rawTime: any): { hh: number; mi: number; ss: number } | null {
+    if (typeof rawTime !== "string") return null;
+    const m = rawTime.trim().toLowerCase().match(/(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*([ap])\s*\.?\s*m\.?)?/);
+    if (!m) return null;
+    let hh = Number(m[1]);
+    const mi = Number(m[2]), ss = Number(m[3] || 0);
+    if (m[4] === "p" && hh < 12) hh += 12;
+    if (m[4] === "a" && hh === 12) hh = 0;
+    if (hh > 23 || mi > 59 || ss > 59) return null;
+    return { hh, mi, ss };
+}
+
 function parseLocalAuditTs(rawDate: any, rawTime: any, fallback: number): number {
-    if (typeof rawDate === "number" && Number.isFinite(rawDate) && rawDate > 0) return rawDate;
+    if (typeof rawDate === "number" && Number.isFinite(rawDate) && rawDate > 0) return rawDate < 1e11 ? rawDate * 1000 : rawDate;
+    const tp = parseLocalTimeParts(rawTime);
     if (typeof rawDate === "string") {
         const s = rawDate.trim();
-        if (/^\d{10,13}$/.test(s)) return Number(s.length === 10 ? Number(s) * 1000 : s);
+        if (/^\d{10,13}$/.test(s)) { const n = Number(s); return n < 1e11 ? n * 1000 : n; }
         const dmy = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
         if (dmy) {
-            const t = Date.UTC(Number(dmy[3]), Number(dmy[2]) - 1, Number(dmy[1]), Number(dmy[4] || 12), Number(dmy[5] || 0), Number(dmy[6] || 0));
+            const h = dmy[4] !== undefined ? Number(dmy[4]) : (tp ? tp.hh : 12);
+            const mi = dmy[5] !== undefined ? Number(dmy[5]) : (tp ? tp.mi : 0);
+            const ss = dmy[6] !== undefined ? Number(dmy[6]) : (tp ? tp.ss : 0);
+            const t = Date.UTC(Number(dmy[3]), Number(dmy[2]) - 1, Number(dmy[1]), h, mi, ss);
             if (Number.isFinite(t)) return t;
         }
         const iso = Date.parse(s.includes(" ") && /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(s) ? s.replace(" ", "T") + "Z" : s);
         if (Number.isFinite(iso)) return iso;
     }
-    if (typeof rawTime === "number" && Number.isFinite(rawTime) && rawTime > 0) return rawTime;
+    if (typeof rawTime === "number" && Number.isFinite(rawTime) && rawTime > 0) return rawTime < 1e11 ? rawTime * 1000 : rawTime;
     return fallback;
 }
 
@@ -2003,18 +2023,21 @@ function localAuditDiff(key: string, beforeVal: any, afterVal: any) {
     return out;
 }
 
-let localAuditHydratedOnce = false;
+let localAuditHydratedV3 = false;
 function hidratarAuditLocalDesdeModulos(forceSync = false): any[] {
     const existing = leerAuditLocal();
-    const hasHydrated = existing.some(e => typeof e?.id === "string" && (e.id.startsWith("hist:") || e.id.startsWith("bkp:")));
-    if (!forceSync && (localAuditHydratedOnce || hasHydrated)) return existing;
+    const hasV3 = existing.some(e => typeof e?.id === "string" && (e.id.startsWith("hist:corssen_backups:") || e.id.startsWith("hist:soporte:") || e.id.startsWith("hist:cfg:")));
+    if (!forceSync && (localAuditHydratedV3 || hasV3)) return existing;
 
     const usuarios = (leerUsuarios() || []).map((u: any) => ({
         usuario: String(u.usuario || "").toLowerCase().trim(),
         nombre: String(u.nombre || u.usuario || "").trim(),
-        rol: String(u.rol || "operador").toLowerCase().trim()
+        rol: String(u.rol || "operador").toLowerCase().trim(),
+        estado: u.estado,
+        creado_en: u.creado_en,
+        actualizado_en: u.actualizado_en
     }));
-    const resolveActor = (raw: any) => {
+    const resolveActor = (raw: any, fallbackRole = "") => {
         const text = String(raw || "").trim();
         const low = text.toLowerCase();
         if (!low || low.includes("sistema") || low.includes("cron") || low.includes("automático") || low.includes("automatico")) {
@@ -2034,7 +2057,8 @@ function hidratarAuditLocalDesdeModulos(forceSync = false): any[] {
         if (low.includes("rodrigo")) return { actor: "rodrigo", actor_name: text, role: "operador" };
         if (low.includes("daniel")) return { actor: "daniel", actor_name: text, role: "admin" };
         const slug = low.replace(/[^a-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "historial";
-        return { actor: slug, actor_name: text, role: "sistema" };
+        const hint = ["admin", "operador"].includes(String(fallbackRole || "").toLowerCase()) ? String(fallbackRole).toLowerCase() : "sistema";
+        return { actor: slug, actor_name: text, role: hint };
     };
 
     const byId = new Map<string, any>();
@@ -2059,38 +2083,65 @@ function hidratarAuditLocalDesdeModulos(forceSync = false): any[] {
 
     const stateKeysList = Object.keys(LOCAL_AUDIT_MODULE_NAMES);
     const hasKeys = (obj: any) => Boolean(obj && typeof obj === "object" && stateKeysList.some(k => obj[k] !== undefined));
+    const isCron = (m: any) => String(m?.tipo || "").toUpperCase().includes("CRON") || String(m?.usuario || "").toLowerCase().includes("cron");
     const now = Date.now();
     let prevData: any = null;
     let lastBackupTs = 0;
 
     try {
+        const metaMap = new Map<string, any>();
         const indexPath = path.join(backupsDir, "historial_backups.json");
         if (fs.existsSync(indexPath)) {
             const metas = JSON.parse(fs.readFileSync(indexPath, "utf8"));
-            if (Array.isArray(metas)) {
-                const ordered = [...metas].sort((a: any, b: any) => (a.timestamp || 0) - (b.timestamp || 0)).slice(-50);
-                for (const meta of ordered) {
-                    const bPath = path.join(backupsDir, `${meta.id}.json`);
-                    if (!fs.existsSync(bPath)) continue;
-                    try {
-                        const snap = JSON.parse(fs.readFileSync(bPath, "utf8"));
-                        const curr = snap?.data && typeof snap.data === "object" ? snap.data : snap;
-                        if (!hasKeys(curr)) continue;
-                        const ts = Number(snap.timestamp || meta.timestamp) || now;
-                        lastBackupTs = Math.max(lastBackupTs, ts);
-                        if (prevData) {
-                            const actorInfo = resolveActor(snap.usuario || meta.usuario);
-                            for (const key of stateKeysList) {
-                                if (curr[key] === undefined) continue;
-                                for (const ch of localAuditDiff(key, prevData[key] ?? null, curr[key])) {
-                                    pushIfMissing(`bkp:${meta.id}:${key}:${ch.id}`, actorInfo, key, ch.id, ch.action, ch.fields, ch.before, ch.after, ts);
-                                }
-                            }
-                        }
-                        prevData = curr;
-                    } catch (_) {}
-                }
+            if (Array.isArray(metas)) for (const m of metas) if (m?.id) metaMap.set(m.id, m);
+        }
+        if (fs.existsSync(backupsDir)) {
+            for (const f of fs.readdirSync(backupsDir)) {
+                if (!f.endsWith(".json") || f === "historial_backups.json" || f === "audit_log.json") continue;
+                const bid = f.replace(/\.json$/, "");
+                if (!metaMap.has(bid)) metaMap.set(bid, { id: bid });
             }
+        }
+        const ordered = [...metaMap.values()].map(m => ({
+            ...m,
+            ts: parseLocalAuditTs(m.timestamp, m.hora, 0) || parseLocalAuditTs(m.fecha, m.hora, now)
+        })).sort((a, b) => a.ts - b.ts);
+
+        for (const meta of ordered) {
+            const bPath = path.join(backupsDir, `${meta.id}.json`);
+            if (!fs.existsSync(bPath)) {
+                if (!isCron(meta)) {
+                    pushIfMissing(`hist:corssen_backups:${meta.id}`, resolveActor(meta.usuario), "corssen_backups", meta.id, "CREATE", ["motivo", "tipo", "fecha", "hora", "usuario"], null, meta, meta.ts);
+                }
+                continue;
+            }
+            try {
+                const snap = JSON.parse(fs.readFileSync(bPath, "utf8"));
+                const curr = snap?.data && typeof snap.data === "object" ? snap.data : snap;
+                const ts = parseLocalAuditTs(snap?.timestamp || meta.timestamp, snap?.hora || meta.hora, meta.ts);
+                if (!hasKeys(curr)) {
+                    if (!isCron(snap) && !isCron(meta)) {
+                        pushIfMissing(`hist:corssen_backups:${meta.id}`, resolveActor(snap?.usuario || meta.usuario), "corssen_backups", meta.id, "CREATE", ["motivo", "tipo", "fecha", "hora", "usuario"], null, { motivo: snap?.motivo || meta.motivo, tipo: snap?.tipo || meta.tipo, fecha: snap?.fecha || meta.fecha, hora: snap?.hora || meta.hora }, ts);
+                    }
+                    continue;
+                }
+                lastBackupTs = Math.max(lastBackupTs, ts);
+                let emitted = 0;
+                if (prevData) {
+                    const actorInfo = resolveActor(snap.usuario || meta.usuario);
+                    for (const key of stateKeysList) {
+                        if (curr[key] === undefined) continue;
+                        for (const ch of localAuditDiff(key, prevData[key] ?? null, curr[key])) {
+                            emitted++;
+                            pushIfMissing(`bkp:${meta.id}:${key}:${ch.id}`, actorInfo, key, ch.id, ch.action, ch.fields, ch.before, ch.after, ts);
+                        }
+                    }
+                }
+                if (!isCron(snap) && !isCron(meta) && emitted === 0) {
+                    pushIfMissing(`hist:corssen_backups:${meta.id}`, resolveActor(snap?.usuario || meta.usuario), "corssen_backups", meta.id, "CREATE", ["motivo", "tipo", "fecha", "hora", "usuario"], null, { motivo: snap?.motivo || meta.motivo, tipo: snap?.tipo || meta.tipo, fecha: snap?.fecha || meta.fecha, hora: snap?.hora || meta.hora }, ts);
+                }
+                prevData = curr;
+            } catch (_) {}
         }
     } catch (_) {}
 
@@ -2106,7 +2157,7 @@ function hidratarAuditLocalDesdeModulos(forceSync = false): any[] {
         list.forEach((item: any, idx: number) => {
             if (!item || typeof item !== "object") return;
             const rid = localAuditRecordId(item, idx);
-            const ts = parseLocalAuditTs(item.fechaRegistro || item.timestamp || item.created_at || item.fecha, item.hora, lastBackupTs || now);
+            const ts = parseLocalAuditTs(item.fechaHora || item.fechaRegistro || item.timestamp || item.created_at || item.fecha, item.hora, lastBackupTs || now);
             const actorInfo = resolveActor(item.usuario || item.responsable || item.tecnico || item.operador || item.conductor || item.mecanico || "");
             pushIfMissing(`hist:${key}:${rid}`, actorInfo, key, rid, "CREATE", Object.keys(item), null, item, ts);
         });
@@ -2118,7 +2169,7 @@ function hidratarAuditLocalDesdeModulos(forceSync = false): any[] {
             if (Array.isArray(ficha.historial)) {
                 ficha.historial.forEach((entry: any, idx: number) => {
                     if (!entry || typeof entry !== "object") return;
-                    const ts = parseLocalAuditTs(entry.fechaRegistro || entry.timestamp || entry.fecha, entry.hora, lastBackupTs || now);
+                    const ts = parseLocalAuditTs(entry.fechaHora || entry.fechaRegistro || entry.timestamp || entry.fecha, entry.hora, lastBackupTs || now);
                     const actorInfo = resolveActor(entry.usuario || entry.responsable || entry.tecnico || ficha.responsable || "");
                     pushIfMissing(`hist:corssen_fichas_v2:${cod}:h:${idx}`, actorInfo, "corssen_fichas_v2", cod, "UPDATE", ["historial"], null, { equipo: ficha.nombre || cod, registroHistorial: entry }, ts);
                 });
@@ -2157,12 +2208,53 @@ function hidratarAuditLocalDesdeModulos(forceSync = false): any[] {
         pushIfMissing("hist:corssen_tanque_combustible_v1:principal", resolveActor(tank.responsable || ""), "corssen_tanque_combustible_v1", "registro_principal", "UPDATE", Object.keys(tank), null, tank, parseLocalAuditTs(tank.actualizado_en || tank.fechaUltimaRecarga, null, lastBackupTs || now));
     }
 
+    try {
+        const sopPath = path.join(process.cwd(), "soporte_mensajes.json");
+        if (fs.existsSync(sopPath)) {
+            const msgs = JSON.parse(fs.readFileSync(sopPath, "utf8"));
+            if (Array.isArray(msgs)) {
+                for (const m of msgs) {
+                    if (!m?.id || m.id === "MSG-INIT-001" || m.esBot || m.autoRespuesta || m.origen === "sistema") continue;
+                    const ts = parseLocalAuditTs(m.timestamp || m.fecha, m.hora, now);
+                    pushIfMissing(`hist:soporte:${m.id}`, resolveActor(m.nombre || m.usuario || "", m.rol), "soporte_chat", m.id, "CREATE", ["usuario", "texto", "hora"], null, { usuario: m.usuario, texto: m.texto, hora: m.hora }, ts);
+                }
+            }
+        }
+    } catch (_) {}
+
+    try {
+        const cfgPath = path.join(process.cwd(), "config_mantenimiento.json");
+        if (fs.existsSync(cfgPath)) {
+            const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+            if (Array.isArray(cfg?.calendario)) {
+                for (const ev of cfg.calendario) {
+                    if (!ev?.id) continue;
+                    const ts = parseLocalAuditTs(ev.creadoEn || ev.fecha, ev.hora, now);
+                    pushIfMissing(`hist:cfg:${ev.id}`, resolveActor("admin", "admin"), "corssen_config_mantenimiento", ev.id, "CREATE", ["titulo", "fecha", "hora", "estado"], null, ev, ts);
+                }
+            }
+            if (Array.isArray(cfg?.historialAvisos)) {
+                for (const av of cfg.historialAvisos) {
+                    if (!av?.id) continue;
+                    const ts = parseLocalAuditTs(av.timestamp || av.fechaEnvio, av.horaEnvio, now);
+                    pushIfMissing(`hist:cfg_av:${av.id}`, resolveActor("admin", "admin"), "corssen_config_mantenimiento", av.id, "CREATE", ["canal", "destinatario", "mensaje"], null, av, ts);
+                }
+            }
+        }
+    } catch (_) {}
+
+    for (const u of usuarios) {
+        const rawTs = u.actualizado_en || u.creado_en;
+        if (!rawTs) continue;
+        pushIfMissing(`hist:usr:${u.usuario}`, resolveActor(u.usuario, u.rol), "usuarios", u.usuario, "UPDATE", ["usuario", "nombre", "rol", "actualizado_en"], null, u, parseLocalAuditTs(rawTs, null, now));
+    }
+
     const merged = [...byId.values()].sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0)).slice(0, 5000);
     try {
         fs.mkdirSync(path.dirname(auditFilePath), { recursive: true });
         fs.writeFileSync(auditFilePath, JSON.stringify(merged, null, 2), "utf8");
     } catch (_) {}
-    localAuditHydratedOnce = true;
+    localAuditHydratedV3 = true;
     return merged;
 }
 

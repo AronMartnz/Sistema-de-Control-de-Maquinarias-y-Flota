@@ -257,3 +257,60 @@ test('audit log retroactively reflects pre-existing module history and backup di
  assert.equal(sysOnly.ok,true);
  assert.ok(Number.isFinite(sysOnly.summary.sistema_count));
 });
+
+test('audit log surfaces October and November records across all corssen_db tables even with many cron backups',async()=>{
+ const {sql,call,login}=setup();
+ sql.prepare("INSERT OR REPLACE INTO usuarios(usuario,password,nombre,rol,estado,actualizado_en) VALUES(?,?,?,?,?,?)")
+  .run('rodrigo.o',sql.prepare("SELECT password FROM usuarios WHERE usuario='operador'").get().password,'Rodrigo O.','operador','activo','2026-10-18 14:00:00');
+ sql.exec(`
+  CREATE TABLE IF NOT EXISTS corssen_stock (id INTEGER PRIMARY KEY AUTOINCREMENT, detalle TEXT NOT NULL, categoria TEXT NOT NULL, marca TEXT, modelo TEXT, medida TEXT, stock INTEGER NOT NULL DEFAULT 0, stock_min INTEGER NOT NULL DEFAULT 1, proveedor TEXT, compatible TEXT, costo REAL DEFAULT 0, actualizado_en DATETIME DEFAULT CURRENT_TIMESTAMP);
+  CREATE TABLE IF NOT EXISTS corssen_combustible (id INTEGER PRIMARY KEY AUTOINCREMENT, capacidad_litros REAL DEFAULT 420, litros_actuales REAL DEFAULT 420, historial_cargas_json TEXT, actualizado_en DATETIME DEFAULT CURRENT_TIMESTAMP);
+  CREATE TABLE IF NOT EXISTS corssen_tambor_aceite (id INTEGER PRIMARY KEY AUTOINCREMENT, capacidad_litros REAL DEFAULT 200, litros_actuales REAL DEFAULT 200, historial_consumos_json TEXT, actualizado_en DATETIME DEFAULT CURRENT_TIMESTAMP);
+  CREATE TABLE IF NOT EXISTS inventory_months (month TEXT PRIMARY KEY, stock_json TEXT NOT NULL, ledger_json TEXT NOT NULL, opening_stock_json TEXT, first_observed_at TEXT NOT NULL, observed_at TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS soporte_chat (id TEXT PRIMARY KEY, usuario TEXT NOT NULL, destinatario TEXT NOT NULL, data TEXT NOT NULL, leido INTEGER NOT NULL DEFAULT 0);
+ `);
+ const octBase={corssen_programa_v2:[{cod:'GPC-01',equipo:'Grúa Kalmar',horometro:'4000'}]};
+ const octEdited={corssen_programa_v2:[{cod:'GPC-01',equipo:'Grúa Kalmar',horometro:'4250'}]};
+ const novEdited={corssen_programa_v2:[{cod:'GPC-01',equipo:'Grúa Kalmar',horometro:'4500'}]};
+ sql.prepare('INSERT INTO corssen_backups(id,fecha,hora,timestamp,motivo,tipo,usuario,data_json) VALUES(?,?,?,?,?,?,?,?)')
+  .run('BKP-OCT-1','10-10-2026','10:00',Date.parse('2026-10-10T10:00:00Z'),'Base Octubre','MANUAL','daniel',JSON.stringify(octBase));
+ sql.prepare('INSERT INTO corssen_backups(id,fecha,hora,timestamp,motivo,tipo,usuario,data_json) VALUES(?,?,?,?,?,?,?,?)')
+  .run('BKP-OCT-2','15-10-2026','12:30',Date.parse('2026-10-15T12:30:00Z'),'Ajuste Octubre','MANUAL','rodrigo.o',JSON.stringify(octEdited));
+ // Insert 55 November cron snapshots so naive LIMIT 50 DESC would otherwise hide October!
+ for(let i=1;i<=55;i++){
+  const ts=Date.parse('2026-11-01T00:00:00Z')+i*6*3600*1000;
+  sql.prepare('INSERT INTO corssen_backups(id,fecha,hora,timestamp,motivo,tipo,usuario,data_json) VALUES(?,?,?,?,?,?,?,?)')
+   .run(`BKP-NOV-CRON-${i}`,'10-11-2026','08:00',ts,'Cron','CRON_AUTOMATICO','Cloudflare Cron Trigger',JSON.stringify(i===55?novEdited:octEdited));
+ }
+ sql.prepare('INSERT INTO corssen_stock(detalle,categoria,stock,actualizado_en) VALUES(?,?,?,?)')
+  .run('Filtro Aire Oct','FILTRO',4,'2026-10-22 16:00:00');
+ sql.prepare('INSERT INTO corssen_combustible(capacidad_litros,litros_actuales,historial_cargas_json,actualizado_en) VALUES(?,?,?,?)')
+  .run(420,310,JSON.stringify([{id:'C-OCT-1',fecha:'2026-10-25',conductor:'Daniel',litros:60}]),'2026-10-25 18:00:00');
+ sql.prepare('INSERT INTO corssen_tambor_aceite(capacidad_litros,litros_actuales,historial_consumos_json,actualizado_en) VALUES(?,?,?,?)')
+  .run(200,150,JSON.stringify([{id:'AC-NOV-1',fecha:'2026-11-12',tecnico:'Rodrigo O.',litros:15}]),'2026-11-12 09:00:00');
+ sql.prepare('INSERT INTO inventory_months(month,stock_json,ledger_json,opening_stock_json,first_observed_at,observed_at) VALUES(?,?,?,?,?,?)')
+  .run('2026-10',JSON.stringify([{id:'REP-1',detalle:'Perno',stock:10}]),JSON.stringify([{id:'MOV-OCT-1',fecha:'2026-10-28',responsable:'daniel',cantidad:2}]),null,'2026-10-01T00:00:00Z','2026-10-31T23:59:00Z');
+ sql.prepare('INSERT INTO inventory_months(month,stock_json,ledger_json,opening_stock_json,first_observed_at,observed_at) VALUES(?,?,?,?,?,?)')
+  .run('2026-11',JSON.stringify([{id:'REP-1',detalle:'Perno',stock:7}]),JSON.stringify([{id:'MOV-NOV-1',fecha:'2026-11-20',responsable:'rodrigo.o',cantidad:3}]),null,'2026-11-01T00:00:00Z','2026-11-30T12:00:00Z');
+ sql.prepare('INSERT INTO soporte_chat(id,usuario,destinatario,data,leido) VALUES(?,?,?,?,?)')
+  .run('MSG-OCT-1','daniel','admin',JSON.stringify({id:'MSG-OCT-1',usuario:'daniel',nombre:'Daniel',rol:'admin',texto:'Consulta octubre',timestamp:'2026-10-27T18:29:49.964Z',hora:'06:29 p. m.'}),1);
+
+ const admin=await login('admin');
+ const res=await call('/api/audit?export=1','GET',undefined,admin);
+ assert.equal(res.status,200);
+ const body=await res.json();
+ const octStart=Date.parse('2026-10-01T00:00:00Z'),novStart=Date.parse('2026-11-01T00:00:00Z');
+ const octEvents=body.events.filter(e=>e.created_at>=octStart&&e.created_at<novStart);
+ const novEvents=body.events.filter(e=>e.created_at>=novStart);
+ assert.ok(octEvents.some(e=>e.id==='bkp:BKP-OCT-2:corssen_programa_v2:GPC-01'&&e.actor==='rodrigo.o'));
+ assert.ok(octEvents.some(e=>e.module_key==='corssen_stock_v2'&&e.after?.detalle==='Filtro Aire Oct'));
+ assert.ok(octEvents.some(e=>e.module_key==='flota_cargas'&&e.record_id==='C-OCT-1'));
+ assert.ok(octEvents.some(e=>e.module_key==='flota_inventario_v3'&&e.record_id==='MOV-OCT-1'));
+ assert.ok(octEvents.some(e=>e.module_key==='soporte_chat'&&e.record_id==='MSG-OCT-1'));
+ assert.ok(octEvents.some(e=>e.module_key==='usuarios'&&e.record_id==='rodrigo.o'));
+ assert.ok(novEvents.some(e=>e.module_key==='corssen_programa_v2'&&e.record_id==='GPC-01'));
+ assert.ok(novEvents.some(e=>e.module_key==='corssen_historial_aceite_v1'&&e.record_id==='AC-NOV-1'));
+ assert.ok(novEvents.some(e=>e.module_key==='flota_inventario_v3'&&e.record_id==='MOV-NOV-1'));
+ assert.ok(novEvents.some(e=>e.module_key==='corssen_stock_v2'&&e.record_id==='REP-1'));
+});
+
