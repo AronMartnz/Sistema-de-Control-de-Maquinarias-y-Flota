@@ -15,7 +15,7 @@ const AUDIT_MODULE_NAMES={
  'corssen_historial_recargas_comb_v1':'Historial de combustible','corssen_kardex_v1':'Kardex de inventario'
 };
 async function ensureAuditLog(db){
- await db.prepare('CREATE TABLE IF NOT EXISTS corssen_audit_log (id TEXT PRIMARY KEY, actor TEXT NOT NULL, role TEXT, module_key TEXT NOT NULL, module_name TEXT NOT NULL, record_id TEXT NOT NULL, action TEXT NOT NULL, changed_fields_json TEXT NOT NULL, before_json TEXT, after_json TEXT, created_at INTEGER NOT NULL)').run();
+ await db.prepare('CREATE TABLE IF NOT EXISTS corssen_audit_log (id TEXT PRIMARY KEY, actor TEXT NOT NULL, actor_name TEXT, role TEXT, module_key TEXT NOT NULL, module_name TEXT NOT NULL, record_id TEXT NOT NULL, action TEXT NOT NULL, changed_fields_json TEXT NOT NULL, before_json TEXT, after_json TEXT, created_at INTEGER NOT NULL)').run();
  await db.prepare('CREATE INDEX IF NOT EXISTS idx_corssen_audit_created ON corssen_audit_log(created_at DESC)').run();
  await db.prepare('CREATE INDEX IF NOT EXISTS idx_corssen_audit_module ON corssen_audit_log(module_key, record_id, created_at DESC)').run();
 }
@@ -50,8 +50,8 @@ function auditDiff(key,beforeValue,afterValue){
 }
 function auditInsertStatements(db,key,beforeValue,afterValue,user,createdAt,expectedVersion){
  const moduleName=AUDIT_MODULE_NAMES[key]||key,encoded=JSON.stringify(afterValue);
- return auditDiff(key,beforeValue,afterValue).map(change=>db.prepare('INSERT INTO corssen_audit_log (id,actor,role,module_key,module_name,record_id,action,changed_fields_json,before_json,after_json,created_at) SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM app_state WHERE key=? AND version=? AND value=?)').bind(
-  crypto.randomUUID(),user.usuario,user.rol,key,moduleName,change.id,change.action,JSON.stringify(change.fields),
+ return auditDiff(key,beforeValue,afterValue).map(change=>db.prepare('INSERT INTO corssen_audit_log (id,actor,actor_name,role,module_key,module_name,record_id,action,changed_fields_json,before_json,after_json,created_at) SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM app_state WHERE key=? AND version=? AND value=?)').bind(
+  crypto.randomUUID(),user.usuario,user.nombre||user.usuario,user.rol,key,moduleName,change.id,change.action,JSON.stringify(change.fields),
   change.before===null?null:JSON.stringify(change.before),change.after===null?null:JSON.stringify(change.after),createdAt,key,expectedVersion,encoded
  ));
 }
@@ -81,7 +81,7 @@ export async function secureFetch(request,env,ctx,app){
   const publicStatus=request.method==='GET' && ['/api/servicio/estado','/api/mantenimiento/config'].includes(path);
   const token=(request.headers.get('Cookie')||'').match(/(?:^|;\s*)corssen_session=([^;]+)/)?.[1];
   const session=token?await db.prepare('SELECT usuario FROM app_sessions WHERE token_hash=? AND expires>?').bind(await hash(token),Date.now()).first():null;
-  const user=session?await db.prepare('SELECT usuario,rol,estado FROM usuarios WHERE lower(usuario)=?').bind(session.usuario).first():null;
+  const user=session?await db.prepare('SELECT usuario,rol,estado,nombre FROM usuarios WHERE lower(usuario)=?').bind(session.usuario).first():null;
   if(!user){if(protectedPage)return Response.redirect(new URL('/login.html',request.url),302);if(publicStatus){const headers=new Headers(request.headers);headers.delete('x-usuario');return app.fetch(new Request(request,{headers}),env,ctx);}return json({error:'SESION_REQUERIDA',mensaje:'Inicia sesión nuevamente'},401);}
   if(user.estado==='suspendido' && user.usuario!=='admin' && protectedPage)return Response.redirect(new URL('/login.html?suspendido=1',request.url),302);
   if(user.estado==='suspendido' && user.usuario!=='admin')return json({error:'USUARIO_SUSPENDIDO'},403);
@@ -124,7 +124,7 @@ export async function secureFetch(request,env,ctx,app){
    const clause=where.length?' WHERE '+where.join(' AND '):'';
    const limit=Math.min(100,Math.max(1,Number(params.get('limit'))||50)),offset=Math.max(0,Number(params.get('offset'))||0);
    const [rows,total]=await Promise.all([
-    db.prepare('SELECT id,actor,role,module_key,module_name,record_id,action,changed_fields_json,before_json,after_json,created_at FROM corssen_audit_log'+clause+' ORDER BY created_at DESC LIMIT ? OFFSET ?').bind(...values,limit,offset).all(),
+    db.prepare('SELECT id,actor,actor_name,role,module_key,module_name,record_id,action,changed_fields_json,before_json,after_json,created_at FROM corssen_audit_log'+clause+' ORDER BY created_at DESC LIMIT ? OFFSET ?').bind(...values,limit,offset).all(),
     db.prepare('SELECT COUNT(*) AS total FROM corssen_audit_log'+clause).bind(...values).first()
    ]);
    return json({ok:true,total:total?.total||0,events:(rows.results||[]).map(row=>({...row,changed_fields:JSON.parse(row.changed_fields_json||'[]'),before:row.before_json?JSON.parse(row.before_json):null,after:row.after_json?JSON.parse(row.after_json):null}))});
