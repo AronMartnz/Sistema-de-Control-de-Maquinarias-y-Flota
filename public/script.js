@@ -2276,6 +2276,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 badgeMenu.style.color = "#4ade80";
             }
             renderizarModuloRespaldos();
+            if (typeof window.cargarAuditoriaCambios === "function") { window.cargarAuditoriaCambios(true); }
         } else {
             if (vistaBloqueo) vistaBloqueo.style.display = "block";
             if (vistaContenido) vistaContenido.style.display = "none";
@@ -2881,9 +2882,20 @@ document.addEventListener("DOMContentLoaded", () => {
     };
 
     // Exportación a Archivo JSON
-    window.descargarBackupJSONCompleto = function() {
-        const usuario = sessionStorage.getItem("nombreUsuario") || "Alexis Santos";
+    window.descargarBackupJSONCompleto = async function() {
+        const usuario = sessionStorage.getItem("nombreUsuario") || "Administrador General";
         const snapshot = capturarEstadoActualSistema("Respaldo Completo Exportado a Archivo", "MANUAL", usuario);
+        try {
+            const resp = await fetch("/api/audit?export=1", { method: "GET", credentials: "same-origin", cache: "no-store" });
+            if (resp.ok) {
+                const auditData = await resp.json();
+                snapshot.auditoria_cambios = {
+                    total: Number(auditData.total || 0),
+                    resumen: auditData.summary || null,
+                    eventos: Array.isArray(auditData.events) ? auditData.events : []
+                };
+            }
+        } catch (_) {}
 
         const jsonStr = JSON.stringify(snapshot, null, 2);
         const blob = new Blob([jsonStr], { type: "application/json" });
@@ -4670,3 +4682,340 @@ if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",
 else sincronizarEstadoCompartido();
 setInterval(sincronizarEstadoCompartido,5000);
 window.addEventListener("focus",sincronizarEstadoCompartido);
+
+
+// =========================================================
+// REGISTRO DE CAMBIOS POR MÓDULO Y ROL (AUDITORÍA + RESPALDO)
+// =========================================================
+(() => {
+    const PAGE_SIZE = 50;
+    let auditEvents = [];
+    let auditTotal = 0;
+    let auditOffset = 0;
+    let auditBusy = false;
+    let auditSearchTimer = null;
+
+    const byId = (id) => document.getElementById(id);
+    const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (ch) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+    })[ch]);
+
+    function setAuditMessage(message, isError = false) {
+        const tbody = byId("tbodyAuditoriaCambios");
+        if (!tbody) return;
+        tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:24px; color:${isError ? "#b91c1c" : "#64748b"};">${esc(message)}</td></tr>`;
+    }
+
+    function buildAuditQueryParams(isExport = false) {
+        const params = new URLSearchParams();
+        if (isExport) {
+            params.set("export", "1");
+            params.set("limit", "5000");
+        } else {
+            params.set("limit", String(PAGE_SIZE));
+            params.set("offset", String(auditOffset));
+        }
+        const q = (byId("filtroAuditoriaTexto")?.value || "").trim();
+        const role = byId("filtroAuditoriaRol")?.value || "";
+        const moduleKey = byId("filtroAuditoriaModulo")?.value || "";
+        const actor = byId("filtroAuditoriaUsuario")?.value || "";
+        const action = byId("filtroAuditoriaAccion")?.value || "";
+        const fromText = byId("filtroAuditoriaDesde")?.value || "";
+        const toText = byId("filtroAuditoriaHasta")?.value || "";
+
+        if (q) params.set("q", q);
+        if (role) params.set("role", role);
+        if (moduleKey) params.set("module", moduleKey);
+        if (actor) params.set("actor", actor);
+        if (action) params.set("action", action);
+        if (fromText) {
+            const fromMs = Date.parse(fromText + "T00:00:00");
+            if (Number.isFinite(fromMs)) params.set("from", String(fromMs));
+        }
+        if (toText) {
+            const toMs = Date.parse(toText + "T00:00:00");
+            if (Number.isFinite(toMs)) params.set("to", String(toMs + 86400000 - 1));
+        }
+        return params;
+    }
+
+    function populateSelectOptions(selectEl, items, valueKey, labelFn, defaultLabel) {
+        if (!selectEl || !Array.isArray(items)) return;
+        const current = selectEl.value;
+        const optionsHtml = [`<option value="">${esc(defaultLabel)}</option>`];
+        const seen = new Set();
+        items.forEach((item) => {
+            const val = item?.[valueKey];
+            if (!val || seen.has(val)) return;
+            seen.add(val);
+            optionsHtml.push(`<option value="${esc(val)}">${esc(labelFn(item))}</option>`);
+        });
+        selectEl.innerHTML = optionsHtml.join("");
+        if (seen.has(current)) selectEl.value = current;
+    }
+
+    function formatAuditDate(ts) {
+        try {
+            return new Intl.DateTimeFormat("es-CL", {
+                dateStyle: "medium",
+                timeStyle: "short",
+                timeZone: "America/Santiago"
+            }).format(new Date(Number(ts)));
+        } catch (_) {
+            return new Date(Number(ts)).toLocaleString("es-CL");
+        }
+    }
+
+    function formatAuditValue(val) {
+        if (val === undefined) return "—";
+        if (val === null) return "Sin valor";
+        const text = typeof val === "string" ? val : JSON.stringify(val, null, 2);
+        return text.length > 4000 ? text.slice(0, 4000) + "\n… (contenido resumido)" : text;
+    }
+
+    function renderAuditDetails(ev) {
+        const fields = Array.isArray(ev.changed_fields) ? ev.changed_fields : [];
+        if (!fields.length) return "<span style=\"color:#64748b;\">Sin detalle de campos</span>";
+        const before = ev.before && typeof ev.before === "object" ? ev.before : {};
+        const after = ev.after && typeof ev.after === "object" ? ev.after : {};
+        return `<details class="audit-change-details">
+            <summary>Ver ${fields.length} campo(s) modificado(s)</summary>
+            <div style="overflow:auto;">
+                <table class="audit-diff-table">
+                    <thead><tr><th>Campo</th><th>Antes</th><th>Después</th></tr></thead>
+                    <tbody>${fields.map((field) => `<tr>
+                        <td><strong>${esc(field)}</strong></td>
+                        <td>${esc(formatAuditValue(before[field]))}</td>
+                        <td>${esc(formatAuditValue(after[field]))}</td>
+                    </tr>`).join("")}</tbody>
+                </table>
+            </div>
+        </details>`;
+    }
+
+    function renderAuditSummary(summary) {
+        const el = byId("resumenAuditoriaCambios");
+        if (!el) return;
+        if (!summary) {
+            el.textContent = auditTotal
+                ? `${auditTotal.toLocaleString("es-CL")} cambios registrados · Rol Administrador y Rol Operador`
+                : "Historial de modificaciones realizadas por usuarios de rol Administrador y Operador en cada módulo.";
+            return;
+        }
+        const totalAll = Number(summary.total_all || 0);
+        const adminCount = Number(summary.admin_count || 0);
+        const opCount = Number(summary.operador_count || 0);
+        const lastTxt = summary.last_event_at ? ` · Último cambio: ${formatAuditDate(summary.last_event_at)}` : "";
+        el.textContent = `Total: ${totalAll.toLocaleString("es-CL")} · Rol Administrador: ${adminCount.toLocaleString("es-CL")} · Rol Operador: ${opCount.toLocaleString("es-CL")}${lastTxt}`;
+    }
+
+    function renderAuditRows() {
+        const tbody = byId("tbodyAuditoriaCambios");
+        if (!tbody) return;
+
+        if (!auditEvents.length) {
+            setAuditMessage("Todavía no hay cambios registrados para los filtros seleccionados.");
+        } else {
+            const actionLabels = {
+                CREATE: "Creó registro",
+                UPDATE: "Editó registro",
+                DELETE: "Eliminó registro",
+                RESTORE: "Restauró registro"
+            };
+            tbody.innerHTML = auditEvents.map((ev) => {
+                const actionCode = String(ev.action || "UPDATE").toUpperCase();
+                const actionText = actionLabels[actionCode] || actionCode;
+                const roleLower = String(ev.role || "operador").toLowerCase();
+                const roleLabel = roleLower === "admin" ? "Administrador" : "Operador";
+                return `<tr>
+                    <td>
+                        <strong>${esc(ev.actor_name || ev.actor)}</strong>
+                        <div class="audit-actor-meta">@${esc(ev.actor)} · ${esc(roleLabel)}</div>
+                    </td>
+                    <td><span class="audit-action-tag audit-action-${esc(actionCode)}">${esc(actionText)}</span></td>
+                    <td>${esc(ev.module_name || ev.module_key)}</td>
+                    <td><strong>${esc(ev.record_id)}</strong></td>
+                    <td class="audit-date-cell">${esc(formatAuditDate(ev.created_at))}</td>
+                    <td>${renderAuditDetails(ev)}</td>
+                </tr>`;
+            }).join("");
+        }
+
+        const first = auditTotal ? auditOffset + 1 : 0;
+        const last = Math.min(auditOffset + PAGE_SIZE, auditTotal);
+        const countEl = byId("paginacionAuditoriaTexto");
+        if (countEl) countEl.textContent = auditTotal ? `Mostrando ${first}–${last} de ${auditTotal} cambios` : "Sin registros";
+        const btnPrev = byId("btnAuditoriaAnterior");
+        const btnNext = byId("btnAuditoriaSiguiente");
+        if (btnPrev) btnPrev.disabled = auditOffset <= 0;
+        if (btnNext) btnNext.disabled = auditOffset + PAGE_SIZE >= auditTotal;
+    }
+
+    window.cargarAuditoriaCambios = async function(resetPage = false) {
+        if (resetPage) auditOffset = 0;
+        if (!byId("tbodyAuditoriaCambios") || auditBusy) return;
+        auditBusy = true;
+        setAuditMessage("Cargando registro de cambios…");
+        try {
+            const resp = await fetch("/api/audit?" + buildAuditQueryParams(false).toString(), {
+                method: "GET",
+                credentials: "same-origin",
+                cache: "no-store"
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.mensaje || data.error || "No se pudo cargar el registro de cambios.");
+            auditEvents = Array.isArray(data.events) ? data.events : [];
+            auditTotal = Number(data.total) || 0;
+            if (data.facets) {
+                populateSelectOptions(byId("filtroAuditoriaModulo"), data.facets.modules || [], "module_key", (m) => m.module_name || m.module_key, "Todos los módulos");
+                populateSelectOptions(byId("filtroAuditoriaUsuario"), data.facets.actors || [], "actor", (a) => {
+                    const r = String(a.role || "").toLowerCase() === "admin" ? "Admin" : "Operador";
+                    return `${a.actor_name || a.actor} (@${a.actor} · ${r})`;
+                }, "Todos los usuarios");
+            }
+            renderAuditSummary(data.summary);
+            renderAuditRows();
+        } catch (err) {
+            setAuditMessage(err?.message || "No se pudo cargar la auditoría. Intenta nuevamente.", true);
+        } finally {
+            auditBusy = false;
+        }
+    };
+
+    window.filtrarAuditoriaCambiosDebounced = function() {
+        if (auditSearchTimer) clearTimeout(auditSearchTimer);
+        auditSearchTimer = setTimeout(() => {
+            window.cargarAuditoriaCambios(true);
+        }, 250);
+    };
+
+    window.limpiarFiltrosAuditoria = function() {
+        ["filtroAuditoriaTexto", "filtroAuditoriaRol", "filtroAuditoriaModulo", "filtroAuditoriaUsuario", "filtroAuditoriaAccion", "filtroAuditoriaDesde", "filtroAuditoriaHasta"]
+            .forEach((id) => {
+                const el = byId(id);
+                if (el) el.value = "";
+            });
+        window.cargarAuditoriaCambios(true);
+    };
+
+    window.cambiarPaginaAuditoria = function(direction) {
+        auditOffset = Math.max(0, auditOffset + Number(direction || 0) * PAGE_SIZE);
+        window.cargarAuditoriaCambios(false);
+    };
+
+    window.respaldarAuditoriaJSON = async function() {
+        const btn = byId("btnRespaldarAuditoriaJSON");
+        if (btn) btn.disabled = true;
+        try {
+            const resp = await fetch("/api/audit?" + buildAuditQueryParams(true).toString(), {
+                method: "GET",
+                credentials: "same-origin",
+                cache: "no-store"
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.mensaje || data.error || "Error al generar respaldo de cambios.");
+
+            const payload = {
+                tipo: "RESPALDO_AUDITORIA_CAMBIOS",
+                generadoEn: new Date().toISOString(),
+                generadoPor: sessionStorage.getItem("nombreUsuario") || sessionStorage.getItem("usuarioLogueado") || "admin",
+                totalEventos: Number(data.total || 0),
+                resumen: data.summary || null,
+                filtros: Object.fromEntries(buildAuditQueryParams(true).entries()),
+                eventos: Array.isArray(data.events) ? data.events : []
+            };
+            const stamp = new Date().toISOString().replace(/[:T]/g, "-").slice(0, 16);
+            const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = `Respaldo_Cambios_Corssen_${stamp}.json`;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+            if (typeof mostrarToast === "function") {
+                mostrarToast(`✓ Respaldo de auditoría descargado (${payload.eventos.length} registros).`, "success");
+            }
+        } catch (err) {
+            alert(err?.message || "No se pudo respaldar el historial de cambios.");
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    };
+
+    function sanitizeCsvCell(raw) {
+        let str = String(raw ?? "");
+        if (/^[=+\-@\t\r]/.test(str)) str = "'" + str;
+        return `"${str.replace(/"/g, "\"\"")}"`;
+    }
+
+    window.exportarAuditoriaCSV = async function() {
+        const btn = byId("btnExportarAuditoriaCSV");
+        if (btn) btn.disabled = true;
+        try {
+            const resp = await fetch("/api/audit?" + buildAuditQueryParams(true).toString(), {
+                method: "GET",
+                credentials: "same-origin",
+                cache: "no-store"
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.mensaje || data.error || "Error al exportar cambios.");
+
+            const events = Array.isArray(data.events) ? data.events : [];
+            const header = ["Fecha y Hora", "Usuario", "Cuenta", "Rol", "Módulo", "Acción", "Registro", "Campos Modificados", "Antes", "Después"];
+            const rows = events.map((ev) => {
+                const fields = Array.isArray(ev.changed_fields) ? ev.changed_fields : [];
+                const beforeObj = ev.before && typeof ev.before === "object" ? ev.before : {};
+                const afterObj = ev.after && typeof ev.after === "object" ? ev.after : {};
+                const beforeSummary = fields.map((f) => `${f}: ${JSON.stringify(beforeObj[f] ?? null)}`).join(" | ");
+                const afterSummary = fields.map((f) => `${f}: ${JSON.stringify(afterObj[f] ?? null)}`).join(" | ");
+                const roleLabel = String(ev.role || "").toLowerCase() === "admin" ? "Administrador" : "Operador";
+                return [
+                    formatAuditDate(ev.created_at),
+                    ev.actor_name || ev.actor,
+                    ev.actor,
+                    roleLabel,
+                    ev.module_name || ev.module_key,
+                    ev.action,
+                    ev.record_id,
+                    fields.join(", "),
+                    beforeSummary,
+                    afterSummary
+                ].map(sanitizeCsvCell).join(";");
+            });
+
+            const csvContent = "\uFEFF" + [header.map(sanitizeCsvCell).join(";"), ...rows].join("\r\n");
+            const stamp = new Date().toISOString().slice(0, 10);
+            const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = `Registro_Cambios_Corssen_${stamp}.csv`;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+            if (typeof mostrarToast === "function") {
+                mostrarToast(`✓ Planilla de cambios exportada (${events.length} registros).`, "success");
+            }
+        } catch (err) {
+            alert(err?.message || "No se pudo exportar el registro de cambios.");
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    };
+
+    const origRenderRespaldos = window.renderizarModuloRespaldos;
+    if (typeof origRenderRespaldos === "function") {
+        window.renderizarModuloRespaldos = function(...args) {
+            const res = origRenderRespaldos.apply(this, args);
+            const sec = byId("respaldosMantencion");
+            const unlocked = sessionStorage.getItem("corssen_modulo_respaldos_desbloqueado") === "true";
+            if (unlocked && sec && sec.classList.contains("active")) {
+                window.cargarAuditoriaCambios(false);
+            }
+            return res;
+        };
+    }
+})();

@@ -5,6 +5,107 @@ const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:
 export const stateKeys=['corssen_programa_v2','corssen_stock_v2','corssen_fichas_v2','flota_vehiculos_v3','flota_maquinarias_v3','flota_cargas','flota_mantenciones_v3','flota_inventario_v3','corssen_tambores_aceite_v2','corssen_tambor_aceite_v1','corssen_historial_aceite_v1','corssen_tanque_combustible_v1','corssen_historial_recargas_comb_v1','corssen_kardex_v1'];
 const hash=async value=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value))),b=>b.toString(16).padStart(2,'0')).join('');
 async function sessions(db){await db.prepare('CREATE TABLE IF NOT EXISTS app_sessions (token_hash TEXT PRIMARY KEY, usuario TEXT NOT NULL, expires INTEGER NOT NULL)').run();}
+
+const AUDIT_MODULE_NAMES={
+ 'corssen_programa_v2':'Programa de mantención','corssen_stock_v2':'Inventario de repuestos','corssen_fichas_v2':'Fichas técnicas',
+ 'flota_vehiculos_v3':'Flota de vehículos','flota_maquinarias_v3':'Maquinaria pesada','flota_cargas':'Combustible y cargas',
+ 'flota_mantenciones_v3':'Gestión de mantenciones','flota_inventario_v3':'Inventario de flota',
+ 'corssen_tambores_aceite_v2':'Tambores de aceite','corssen_tambor_aceite_v1':'Tambor de aceite',
+ 'corssen_historial_aceite_v1':'Historial de aceite','corssen_tanque_combustible_v1':'Estanque de combustible',
+ 'corssen_historial_recargas_comb_v1':'Historial de combustible','corssen_kardex_v1':'Kardex de inventario'
+};
+async function ensureAuditLog(db){
+ await db.prepare('CREATE TABLE IF NOT EXISTS corssen_audit_log (id TEXT PRIMARY KEY, actor TEXT NOT NULL, actor_name TEXT, role TEXT, module_key TEXT NOT NULL, module_name TEXT NOT NULL, record_id TEXT NOT NULL, action TEXT NOT NULL, changed_fields_json TEXT NOT NULL, before_json TEXT, after_json TEXT, created_at INTEGER NOT NULL)').run();
+ await db.prepare('CREATE INDEX IF NOT EXISTS idx_corssen_audit_created ON corssen_audit_log(created_at DESC)').run();
+ await db.prepare('CREATE INDEX IF NOT EXISTS idx_corssen_audit_module ON corssen_audit_log(module_key, record_id, created_at DESC)').run();
+ await db.prepare('CREATE INDEX IF NOT EXISTS idx_corssen_audit_role ON corssen_audit_log(role, created_at DESC)').run();
+}
+function auditRecordId(item,index){
+ if(item&&typeof item==='object'){
+  for(const key of ['cod','codigo','id','folioOT','folio','numeroMaquinaria','numeroVehiculo','patente','placa','codigoEquipo','numeroSerie']){
+   const value=item[key];if(value!==undefined&&value!==null&&String(value).trim())return String(value).trim();
+  }
+ }
+ return String(index);
+}
+function auditRecordMap(key,value){
+ if(value===null||value===undefined)return new Map();
+ if(Array.isArray(value))return new Map(value.map((item,index)=>[auditRecordId(item,index),item]));
+ if(value&&typeof value==='object'){
+  if(['corssen_fichas_v2','corssen_tambores_aceite_v2'].includes(key))return new Map(Object.entries(value));
+  return new Map([['registro_principal',value]]);
+ }
+ return new Map([['registro_principal',value]]);
+}
+function auditDiff(key,beforeValue,afterValue){
+ const before=auditRecordMap(key,beforeValue),after=auditRecordMap(key,afterValue),out=[];
+ for(const id of new Set([...before.keys(),...after.keys()])){
+  const oldValue=before.get(id),newValue=after.get(id);
+  if(JSON.stringify(oldValue)===JSON.stringify(newValue))continue;
+  const action=oldValue===undefined?'CREATE':newValue===undefined?'DELETE':'UPDATE';
+  const oldObj=oldValue&&typeof oldValue==='object'?oldValue:{value:oldValue};
+  const newObj=newValue&&typeof newValue==='object'?newValue:{value:newValue};
+  const fields=[...new Set([...Object.keys(oldObj),...Object.keys(newObj)])].filter(field=>JSON.stringify(oldObj[field])!==JSON.stringify(newObj[field]));
+  out.push({id,action,fields,before:oldValue===undefined?null:oldValue,after:newValue===undefined?null:newValue});
+ }
+ return out;
+}
+function auditInsertStatements(db,key,beforeValue,afterValue,user,createdAt,expectedVersion){
+ const moduleName=AUDIT_MODULE_NAMES[key]||key,encoded=JSON.stringify(afterValue);
+ const role=String(user.rol||'operador').toLowerCase().trim();
+ return auditDiff(key,beforeValue,afterValue).map(change=>db.prepare('INSERT INTO corssen_audit_log (id,actor,actor_name,role,module_key,module_name,record_id,action,changed_fields_json,before_json,after_json,created_at) SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM app_state WHERE key=? AND version=? AND value=?)').bind(
+  crypto.randomUUID(),user.usuario,user.nombre||user.usuario,role,key,moduleName,change.id,change.action,JSON.stringify(change.fields),
+  change.before===null?null:JSON.stringify(change.before),change.after===null?null:JSON.stringify(change.after),createdAt,key,expectedVersion,encoded
+ ));
+}
+async function handleAuditGet(request,db){
+ await ensureAuditLog(db);
+ const params=new URL(request.url).searchParams,where=[],values=[];
+ const moduleKey=params.get('module'),actor=params.get('actor'),role=params.get('role'),action=params.get('action'),recordId=params.get('record_id'),q=params.get('q');
+ if(moduleKey){where.push('module_key=?');values.push(moduleKey);}
+ if(actor){where.push('lower(actor)=?');values.push(String(actor).toLowerCase().trim());}
+ if(role){where.push('lower(role)=?');values.push(String(role).toLowerCase().trim());}
+ if(action){where.push('upper(action)=?');values.push(String(action).toUpperCase().trim());}
+ if(recordId){where.push('record_id=?');values.push(recordId);}
+ if(q&&q.trim()){
+  const like='%'+q.trim().toLowerCase()+'%';
+  where.push("(lower(actor) LIKE ? OR lower(COALESCE(actor_name,'')) LIKE ? OR lower(module_name) LIKE ? OR lower(record_id) LIKE ? OR lower(changed_fields_json) LIKE ?)");
+  values.push(like,like,like,like,like);
+ }
+ const from=Number(params.get('from')),to=Number(params.get('to'));
+ if(Number.isFinite(from)&&from>0){where.push('created_at>=?');values.push(from);}
+ if(Number.isFinite(to)&&to>0){where.push('created_at<=?');values.push(to);}
+ const clause=where.length?' WHERE '+where.join(' AND '):'';
+ const isExport=params.get('export')==='1';
+ const limit=isExport?Math.min(5000,Math.max(1,Number(params.get('limit'))||5000)):Math.min(100,Math.max(1,Number(params.get('limit'))||50));
+ const offset=isExport?0:Math.max(0,Number(params.get('offset'))||0);
+ const [rows,total,summaryRow,modFacets,actorFacets]=await Promise.all([
+  db.prepare('SELECT id,actor,actor_name,role,module_key,module_name,record_id,action,changed_fields_json,before_json,after_json,created_at FROM corssen_audit_log'+clause+' ORDER BY created_at DESC LIMIT ? OFFSET ?').bind(...values,limit,offset).all(),
+  db.prepare('SELECT COUNT(*) AS total FROM corssen_audit_log'+clause).bind(...values).first(),
+  db.prepare("SELECT COUNT(*) AS total_all, SUM(CASE WHEN lower(COALESCE(role,''))='admin' THEN 1 ELSE 0 END) AS admin_count, SUM(CASE WHEN lower(COALESCE(role,''))='operador' THEN 1 ELSE 0 END) AS operador_count, MAX(created_at) AS last_event_at FROM corssen_audit_log").first(),
+  db.prepare('SELECT DISTINCT module_key, module_name FROM corssen_audit_log ORDER BY module_name ASC').all(),
+  db.prepare("SELECT actor, MAX(COALESCE(actor_name, actor)) AS actor_name, MAX(lower(COALESCE(role,'operador'))) AS role FROM corssen_audit_log GROUP BY lower(actor) ORDER BY actor_name ASC").all()
+ ]);
+ const knownModules=Object.entries(AUDIT_MODULE_NAMES).map(([module_key,module_name])=>({module_key,module_name}));
+ const modMap=new Map(knownModules.map(m=>[m.module_key,m]));
+ for(const m of (modFacets?.results||[]))if(m.module_key&&!modMap.has(m.module_key))modMap.set(m.module_key,m);
+ return json({
+  ok:true,
+  total:Number(total?.total||0),
+  summary:{
+   total_all:Number(summaryRow?.total_all||0),
+   admin_count:Number(summaryRow?.admin_count||0),
+   operador_count:Number(summaryRow?.operador_count||0),
+   last_event_at:summaryRow?.last_event_at||null
+  },
+  facets:{
+   modules:[...modMap.values()],
+   actors:actorFacets?.results||[]
+  },
+  events:(rows.results||[]).map(row=>({...row,changed_fields:JSON.parse(row.changed_fields_json||'[]'),before:row.before_json?JSON.parse(row.before_json):null,after:row.after_json?JSON.parse(row.after_json):null}))
+ });
+}
+
 export async function secureFetch(request,env,ctx,app){
  const url=new URL(request.url),path=url.pathname;
  if(/(?:^|\/)(?:usuarios\.json|server\.ts|worker\.js|platform\.js|support-chat\.js|[^/]+\.(?:sql|toml|env))$/i.test(path)||path.includes('/backups/'))return json({error:'Archivo no público'},403);
@@ -51,6 +152,11 @@ export async function secureFetch(request,env,ctx,app){
    if(request.method!=='GET')return json({error:'Método no permitido'},405);
    return json(await inventoryMonthHistory(db));
   }
+  if(path==='/api/audit'){
+   if(!general)return json({error:'Acceso exclusivo del administrador general'},403);
+   if(request.method!=='GET')return json({error:'Método no permitido'},405);
+   return await handleAuditGet(request,db);
+  }
   if(path==='/api/usuarios/claves' && !general)return json({error:'Acceso exclusivo del administrador general'},403);
   const ownAvatar=path==='/api/perfil/avatar'||path===`/api/usuarios/${encodeURIComponent(user.usuario)}/avatar`;
   if(path.startsWith('/api/usuarios') && !admin && !ownAvatar)return json({error:'Acceso exclusivo de administración'},403);
@@ -88,15 +194,15 @@ async function liveState(request,db,user){
  }
  if(request.method==='GET'){const {results}=await db.prepare('SELECT key,value,version FROM app_state').all();return json({ok:true,user:{usuario:user.usuario,nombre:user.nombre,rol:user.rol},entries:results.map(r=>({key:r.key,value:JSON.parse(r.value),version:r.version}))});}
  if(request.method!=='PUT')return json({error:'Método no permitido'},405);
+ await ensureAuditLog(db);
  const body=await request.json();
  const changes=body.entries || [body];
  if(!Array.isArray(changes)||!changes.length||changes.length>stateKeys.length||new Set(changes.map(c=>c.key)).size!==changes.length)return json({error:'Cambios inválidos'},400);
- const statements=[],versions={},guard=crypto.randomUUID();
+ const statements=[],auditStatements=[],versions={},guard=crypto.randomUUID(),auditNow=Date.now();
  await db.prepare('CREATE TABLE IF NOT EXISTS app_state_guard (id TEXT PRIMARY KEY, valid INTEGER NOT NULL CHECK(valid=1))').run();
  for(const change of changes){
   const {key,value,version}=change;
   if(!stateKeys.includes(key)||value===undefined||!Number.isInteger(version)||version<0)return json({error:'Estado inválido'},400);
-
   if(value===null || typeof value!=='object')return json({error:'Datos del módulo inválidos'},400);
   const arrayKeys=['corssen_programa_v2','corssen_stock_v2','flota_vehiculos_v3','flota_maquinarias_v3','flota_cargas','flota_mantenciones_v3','flota_inventario_v3','corssen_historial_aceite_v1','corssen_historial_recargas_comb_v1'];
   if(arrayKeys.includes(key) && !Array.isArray(value))return json({error:'El módulo requiere una lista de registros'},400);
@@ -110,6 +216,7 @@ async function liveState(request,db,user){
   if(user.rol!=='admin' && ['corssen_programa_v2','corssen_fichas_v2','flota_vehiculos_v3','flota_maquinarias_v3'].includes(key) && !(key==='corssen_programa_v2' && canEditProg) && !allowedWorkOrderUpdate(key,current?JSON.parse(current.value):null,value,changes))return json({error:'Acceso exclusivo de administración'},403);
   if(current?.value===encoded){versions[key]=current.version;continue;}
   if((current?.version||0)!==version)return json({error:'CONFLICTO',mensaje:'Otro usuario modificó este módulo. Tus cambios se conservan en este dispositivo.'},409);
+  auditStatements.push(...auditInsertStatements(db,key,current?JSON.parse(current.value):null,value,user,auditNow,version+1));
   const id=guard+key;
   statements.push(db.prepare('INSERT OR IGNORE INTO app_state(key,value,version) VALUES(?,?,0)').bind(key,encoded));
   statements.push(db.prepare('INSERT INTO app_state_guard(id,valid) SELECT ?,CASE WHEN EXISTS(SELECT 1 FROM app_state WHERE key=? AND version=?) THEN 1 ELSE 0 END').bind(id,key,version));
@@ -119,10 +226,13 @@ async function liveState(request,db,user){
  }
  const trackInventory=changes.some(c=>['corssen_stock_v2','flota_inventario_v3'].includes(c.key));
  if(trackInventory && statements.length){await ensureInventoryMonths(db);const now=new Date();statements.unshift(inventoryMonthStatement(db,now,true));statements.push(inventoryMonthStatement(db,now));}
- try {if(statements.length)await db.batch(statements);}
+ const inlineAudit=auditStatements.slice(0,50),extraAudit=auditStatements.slice(50);
+ try {
+  if(statements.length)await db.batch([...statements,...inlineAudit]);
+  for(let i=0;i<extraAudit.length;i+=80)await db.batch(extraAudit.slice(i,i+80));
+ }
  catch(error){if(String(error).includes('CHECK constraint'))return json({error:'CONFLICTO'},409);throw error;}
  return json({ok:true,versions,version:body.key?versions[body.key]:undefined});
-
 }
 // Versioned editing used by the legacy fleet/sheet endpoints as well as live clients.
 async function records(request,db,user,app,env,ctx){
@@ -148,6 +258,7 @@ async function records(request,db,user,app,env,ctx){
  }
  if(!['PUT','POST','DELETE'].includes(request.method))return json({error:'Método no permitido'},405);
  const body=request.method==='DELETE'?null:await request.json();
+ const beforeValue=JSON.parse(row.value);
  if(path==='/api/sync/fichas'){
   if(!body.fichas||typeof body.fichas!=='object'||Array.isArray(body.fichas))return json({error:'Fichas inválidas'},400);
   Object.assign(value,body.fichas);
@@ -156,8 +267,12 @@ async function records(request,db,user,app,env,ctx){
   if(sheet){if(body)value[code]={...value[code],...body,codigo:code};else delete value[code];}
   else{const index=value.findIndex(p=>String(p.cod).toUpperCase()===code);if(body){const next={...(value[index]||{}),...body,cod:code};if(index<0)value.push(next);else value[index]=next;}else if(index>=0)value.splice(index,1);}
  }
- const result=await db.prepare('UPDATE app_state SET value=?,version=version+1 WHERE key=? AND version=?').bind(JSON.stringify(value),key,row.version).run();
- if(!result.meta?.changes&&!result.changes)return json({error:'CONFLICTO',mensaje:'Otra sesión modificó este módulo; vuelve a intentarlo'},409);
+ await ensureAuditLog(db);
+ const encoded=JSON.stringify(value),auditStatements=auditInsertStatements(db,key,beforeValue,value,user,Date.now(),row.version+1);
+ const result=await db.batch([db.prepare('UPDATE app_state SET value=?,version=version+1 WHERE key=? AND version=?').bind(encoded,key,row.version),...auditStatements.slice(0,50)]);
+ const updateResult=result?.[0];
+ if(!updateResult?.meta?.changes&&!updateResult?.changes)return json({error:'CONFLICTO',mensaje:'Otra sesión modificó este módulo; vuelve a intentarlo'},409);
+ for(let i=50;i<auditStatements.length;i+=80)await db.batch(auditStatements.slice(i,i+80));
  return json({ok:true,mensaje:'Registro guardado',version:row.version+1});
 }
 // Operators may update operational readings/history only together with work orders;

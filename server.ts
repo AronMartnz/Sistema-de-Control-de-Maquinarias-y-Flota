@@ -235,6 +235,46 @@ function verificarAdmin(req: express.Request, res: express.Response, next: expre
     next();
 }
 
+
+const auditFilePath = path.join(process.cwd(), "backups", "audit_log.json");
+function leerAuditLocal(): any[] {
+    try {
+        if (fs.existsSync(auditFilePath)) {
+            const parsed = JSON.parse(fs.readFileSync(auditFilePath, "utf8"));
+            if (Array.isArray(parsed)) return parsed;
+        }
+    } catch (_) {}
+    return [];
+}
+function registrarAuditLocal(req: express.Request, moduleKey: string, moduleName: string, recordId: string, action: string, beforeObj: any, afterObj: any) {
+    try {
+        const actor = String(req.headers["x-usuario"] || "sistema").toLowerCase().trim();
+        const usuarios = leerUsuarios() || [];
+        const found = usuarios.find((u: any) => String(u.usuario || "").toLowerCase() === actor);
+        const oldO = beforeObj && typeof beforeObj === "object" ? beforeObj : {};
+        const newO = afterObj && typeof afterObj === "object" ? afterObj : {};
+        const fields = [...new Set([...Object.keys(oldO), ...Object.keys(newO)])].filter(f => JSON.stringify(oldO[f]) !== JSON.stringify(newO[f]));
+        if (action === "UPDATE" && fields.length === 0) return;
+        const list = leerAuditLocal();
+        list.unshift({
+            id: "AUD-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7),
+            actor,
+            actor_name: found?.nombre || actor,
+            role: String(found?.rol || "operador").toLowerCase(),
+            module_key: moduleKey,
+            module_name: moduleName,
+            record_id: recordId,
+            action,
+            changed_fields: fields,
+            before: beforeObj ?? null,
+            after: afterObj ?? null,
+            created_at: Date.now()
+        });
+        try { fs.mkdirSync(path.dirname(auditFilePath), { recursive: true }); } catch (_) {}
+        fs.writeFileSync(auditFilePath, JSON.stringify(list.slice(0, 5000), null, 2), "utf8");
+    } catch (_) {}
+}
+
 function verificarPermisoProgramaMantencion(req: express.Request, res: express.Response, next: express.NextFunction) {
     const usuarioHeader = String(req.headers["x-usuario"] || "").toLowerCase().trim();
     if (!usuarioHeader) {
@@ -990,13 +1030,18 @@ app.put("/api/programa/:cod", verificarPermisoProgramaMantencion, (req, res) => 
         let programa = leerPrograma();
 
         const index = programa.findIndex(p => String(p.cod).toLowerCase() === cod.toLowerCase());
+        const prevItem = index !== -1 ? { ...programa[index] } : null;
+        const nextItem = index !== -1
+            ? { ...programa[index], ...datosEquipo, cod: programa[index].cod, actualizado_en: new Date().toISOString() }
+            : { ...datosEquipo, cod: cod, actualizado_en: new Date().toISOString() };
         if (index !== -1) {
-            programa[index] = { ...programa[index], ...datosEquipo, cod: programa[index].cod, actualizado_en: new Date().toISOString() };
+            programa[index] = nextItem;
         } else {
-            programa.push({ ...datosEquipo, cod: cod, actualizado_en: new Date().toISOString() });
+            programa.push(nextItem);
         }
 
         guardarPrograma(programa);
+        registrarAuditLocal(req, "corssen_programa_v2", "Programa de mantención", nextItem.cod, prevItem ? "UPDATE" : "CREATE", prevItem, nextItem);
 
         // Sincronizar de inmediato el último backup en disco para que /api/backup/obtener/ultimo tenga el estado actualizado
         try {
@@ -1041,8 +1086,10 @@ app.delete("/api/programa/:cod", verificarAdmin, (req, res) => {
     try {
         const cod = decodeURIComponent(req.params.cod).trim().toLowerCase();
         let programa = leerPrograma();
+        const prevItem = programa.find(p => String(p.cod).toLowerCase() === cod) || null;
         programa = programa.filter(p => String(p.cod).toLowerCase() !== cod);
         guardarPrograma(programa);
+        if (prevItem) registrarAuditLocal(req, "corssen_programa_v2", "Programa de mantención", prevItem.cod || cod.toUpperCase(), "DELETE", prevItem, null);
 
         // Limpiar también del último backup en disco si existe
         try {
@@ -1882,6 +1929,62 @@ app.get("/usuarios", (req, res) => {
     const rootUsuarios = path.join(process.cwd(), "usuarios.html");
     if (fs.existsSync(rootUsuarios)) return res.sendFile(rootUsuarios);
     res.sendFile(path.join(publicPath, "usuarios.html"));
+});
+
+
+app.get("/api/audit", (req, res) => {
+    const usuarioHeader = String(req.headers["x-usuario"] || "").toLowerCase().trim();
+    if (usuarioHeader !== "admin") {
+        return res.status(403).json({ error: "Acceso exclusivo del administrador general" });
+    }
+    const all = leerAuditLocal();
+    const q = String(req.query.q || "").trim().toLowerCase();
+    const role = String(req.query.role || "").trim().toLowerCase();
+    const moduleKey = String(req.query.module || "").trim();
+    const actor = String(req.query.actor || "").trim().toLowerCase();
+    const action = String(req.query.action || "").trim().toUpperCase();
+    const from = Number(req.query.from);
+    const to = Number(req.query.to);
+
+    const filtered = all.filter(ev => {
+        if (role && String(ev.role || "").toLowerCase() !== role) return false;
+        if (moduleKey && ev.module_key !== moduleKey) return false;
+        if (actor && String(ev.actor || "").toLowerCase() !== actor) return false;
+        if (action && String(ev.action || "").toUpperCase() !== action) return false;
+        if (Number.isFinite(from) && from > 0 && ev.created_at < from) return false;
+        if (Number.isFinite(to) && to > 0 && ev.created_at > to) return false;
+        if (q) {
+            const hay = [ev.actor, ev.actor_name, ev.module_name, ev.record_id, ...(ev.changed_fields || [])].join(" ").toLowerCase();
+            if (!hay.includes(q)) return false;
+        }
+        return true;
+    });
+    const isExport = req.query.export === "1";
+    const limit = isExport ? Math.min(5000, Math.max(1, Number(req.query.limit) || 5000)) : Math.min(100, Math.max(1, Number(req.query.limit) || 50));
+    const offset = isExport ? 0 : Math.max(0, Number(req.query.offset) || 0);
+    const adminCount = all.filter(e => String(e.role || "").toLowerCase() === "admin").length;
+    const opCount = all.filter(e => String(e.role || "").toLowerCase() === "operador").length;
+    const modMap = new Map<string, any>();
+    const actMap = new Map<string, any>();
+    for (const e of all) {
+        if (e.module_key && !modMap.has(e.module_key)) modMap.set(e.module_key, { module_key: e.module_key, module_name: e.module_name });
+        if (e.actor && !actMap.has(e.actor.toLowerCase())) actMap.set(e.actor.toLowerCase(), { actor: e.actor, actor_name: e.actor_name || e.actor, role: e.role || "operador" });
+    }
+    res.json({
+        ok: true,
+        total: filtered.length,
+        summary: {
+            total_all: all.length,
+            admin_count: adminCount,
+            operador_count: opCount,
+            last_event_at: all[0]?.created_at || null
+        },
+        facets: {
+            modules: [...modMap.values()],
+            actors: [...actMap.values()]
+        },
+        events: filtered.slice(offset, offset + limit)
+    });
 });
 
 app.get("*", (req, res) => {

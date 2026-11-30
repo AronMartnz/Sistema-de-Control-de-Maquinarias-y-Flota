@@ -9,7 +9,7 @@ function setup(){
  const password=crypto.randomUUID();
  for(const [usuario,rol] of [['admin','admin'],['daniel','admin'],['operador','operador'],['otro','operador']])sql.prepare('INSERT INTO usuarios(usuario,password,nombre,rol) VALUES(?,?,?,?)').run(usuario,password,usuario,rol);
  const data=new Map([["config_servicio",JSON.stringify({estadoServicio:"activo"})],["config_mantenimiento",JSON.stringify({mantenimientoActivo:false})]]);
- const DB={prepare(query){const st=sql.prepare(query);let args=[];return {bind(...a){args=a;return this},async run(){const r=st.run(...args);return {success:true,meta:{changes:Number(r.changes)}}},async first(){return st.get(...args)||null},async all(){return {results:st.all(...args)}}}},async batch(sts){sql.exec('BEGIN');try{for(const st of sts)await st.run();sql.exec('COMMIT')}catch(e){sql.exec('ROLLBACK');throw e;}}};
+ const DB={prepare(query){const st=sql.prepare(query);let args=[];return {bind(...a){args=a;return this},async run(){const r=st.run(...args);return {success:true,meta:{changes:Number(r.changes)}}},async first(){return st.get(...args)||null},async all(){return {results:st.all(...args)}}}},async batch(sts){sql.exec('BEGIN');try{const out=[];for(const st of sts)out.push(await st.run());sql.exec('COMMIT');return out;}catch(e){sql.exec('ROLLBACK');throw e;}}};
  const env={DB,CORSSEN_STORAGE:{get:async(k,t)=>data.has(k)?t==='json'||t?.type==='json'?JSON.parse(data.get(k)):data.get(k):null,put:async(k,v)=>data.set(k,v),delete:async k=>data.delete(k)}};
  const call=(path,method='GET',body,cookie='',headers={})=>worker.fetch(new Request('https://test'+path,{method,headers:{'Content-Type':'application/json',Cookie:cookie,...headers},body:body===undefined?undefined:JSON.stringify(body)}),env,{});
  const login=async user=>{const r=await call('/api/login','POST',{usuario:user,password});assert.equal(r.status,200);return r.headers.get('set-cookie').split(';')[0]};
@@ -167,4 +167,32 @@ test('rodrigo o. can edit maintenance program entries but remains restricted fro
  const progVer=st.entries.find(e=>e.key==='corssen_programa_v2')?.version ?? 0;
  assert.equal((await call('/api/state','PUT',{key:'corssen_programa_v2',value:[{cod:'GPC-01',equipo:'Grúa Editada'}],version:progVer},rodrigo)).status,200);
  assert.equal((await call('/api/state','PUT',{key:'flota_vehiculos_v3',value:[],version:0},rodrigo)).status,403);
+});
+
+test('audit log captures changes from both admin and operator roles per module and supports filtered export',async()=>{
+ const {sql,call,login}=setup();
+ sql.prepare("INSERT OR REPLACE INTO usuarios(usuario,password,nombre,rol,estado) VALUES(?,?,?,?,?)")
+  .run('rodrigo.o',sql.prepare("SELECT password FROM usuarios WHERE usuario='operador'").get().password,'Rodrigo O.','operador','activo');
+ const admin=await login('admin'),daniel=await login('daniel'),op=await login('operador'),rodrigo=await login('rodrigo.o');
+ await call('/api/state','GET',undefined,admin);
+ assert.equal((await call('/api/state','PUT',{key:'corssen_stock_v2',value:[{id:'FIL-01',detalle:'Filtro Aceite',stock:10}],version:0},admin)).status,200);
+ assert.equal((await call('/api/state','PUT',{key:'flota_cargas',value:[{id:'CARGA-1',litros:50,equipo:'GPC-01'}],version:0},op)).status,200);
+ assert.equal((await call('/api/programa/GPC-01','PUT',{equipo:'Grúa Kalmar',horometro:'4100',estado:'Operativo'},rodrigo)).status,200);
+ assert.equal((await call('/api/audit','GET',undefined,op)).status,403);
+ assert.equal((await call('/api/audit','GET',undefined,daniel)).status,403);
+ const allRes=await call('/api/audit?export=1','GET',undefined,admin);
+ assert.equal(allRes.status,200);
+ const all=await allRes.json();
+ assert.equal(all.ok,true);
+ assert.ok(all.summary.admin_count>=1);
+ assert.ok(all.summary.operador_count>=2);
+ const adminOnly=await(await call('/api/audit?role=admin','GET',undefined,admin)).json();
+ assert.ok(adminOnly.events.length>=1 && adminOnly.events.every(e=>e.role==='admin'));
+ const opOnly=await(await call('/api/audit?role=operador','GET',undefined,admin)).json();
+ assert.ok(opOnly.events.length>=2 && opOnly.events.every(e=>e.role==='operador'));
+ const rodrigoProg=await(await call('/api/audit?module=corssen_programa_v2&actor=rodrigo.o','GET',undefined,admin)).json();
+ assert.equal(rodrigoProg.events.length,1);
+ assert.equal(rodrigoProg.events[0].record_id,'GPC-01');
+ assert.equal(rodrigoProg.events[0].actor_name,'Rodrigo O.');
+ assert.ok(rodrigoProg.events[0].changed_fields.includes('horometro'));
 });
