@@ -4703,7 +4703,7 @@ window.addEventListener("focus",sincronizarEstadoCompartido);
     function setAuditMessage(message, isError = false) {
         const tbody = byId("tbodyAuditoriaCambios");
         if (!tbody) return;
-        tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:24px; color:${isError ? "#b91c1c" : "#64748b"};">${esc(message)}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; padding:24px; color:${isError ? "#b91c1c" : "#64748b"};">${esc(message)}</td></tr>`;
     }
 
     function formatAuditRoleLabel(role, short = false) {
@@ -4832,7 +4832,7 @@ window.addEventListener("focus",sincronizarEstadoCompartido);
                 DELETE: "Eliminó registro",
                 RESTORE: "Restauró registro"
             };
-            tbody.innerHTML = auditEvents.map((ev) => {
+            tbody.innerHTML = auditEvents.map((ev, idx) => {
                 const actionCode = String(ev.action || "UPDATE").toUpperCase();
                 const actionText = actionLabels[actionCode] || actionCode;
                 const roleLabel = formatAuditRoleLabel(ev.role, false);
@@ -4846,6 +4846,7 @@ window.addEventListener("focus",sincronizarEstadoCompartido);
                     <td><strong>${esc(ev.record_id)}</strong></td>
                     <td class="audit-date-cell">${esc(formatAuditDate(ev.created_at))}</td>
                     <td>${renderAuditDetails(ev)}</td>
+                    <td><button type="button" class="btn-secundario audit-download-btn" onclick="descargarRespaldoEventoAudit(${idx}, this)" title="Descargar respaldo JSON de este cambio">⬇ Descargar</button></td>
                 </tr>`;
             }).join("");
         }
@@ -4965,6 +4966,89 @@ window.addEventListener("focus",sincronizarEstadoCompartido);
             alert(err?.message || "No se pudo respaldar el historial de cambios.");
         } finally {
             if (btn) btn.disabled = false;
+        }
+    };
+
+    window.descargarRespaldoEventoAudit = async function(idx, btnEl) {
+        const ev = auditEvents[Number(idx)];
+        if (!ev) return;
+        if (btnEl) btnEl.disabled = true;
+        try {
+            let cloudSnap = null;
+            const idStr = String(ev.id || "");
+            const matchBkp = idStr.match(/^(?:bkp|kv):([^:]+):/) || idStr.match(/^hist:(?:corssen_backups|kv_backups):(.+)$/);
+            if (matchBkp && matchBkp[1]) {
+                try {
+                    const snapResp = await fetch("/api/backup/obtener/" + encodeURIComponent(matchBkp[1]), {
+                        method: "GET",
+                        credentials: "same-origin",
+                        cache: "no-store"
+                    });
+                    if (snapResp.ok) {
+                        const snapJson = await snapResp.json().catch(() => null);
+                        if (snapJson && (snapJson.data || snapJson.corssen_programa_v2)) cloudSnap = snapJson;
+                    }
+                } catch (_) {}
+            }
+
+            const actionCode = String(ev.action || "UPDATE").toUpperCase();
+            const payload = {
+                tipo: "RESPALDO_EVENTO_AUDITORIA",
+                generadoEn: new Date().toISOString(),
+                generadoPor: sessionStorage.getItem("nombreUsuario") || sessionStorage.getItem("usuarioLogueado") || "admin",
+                evento: {
+                    id: ev.id,
+                    fecha: formatAuditDate(ev.created_at),
+                    created_at: ev.created_at,
+                    usuario: ev.actor,
+                    nombreUsuario: ev.actor_name || ev.actor,
+                    rol: ev.role,
+                    modulo: ev.module_key,
+                    moduloNombre: ev.module_name || ev.module_key,
+                    registro: ev.record_id,
+                    accion: actionCode,
+                    camposModificados: Array.isArray(ev.changed_fields) ? ev.changed_fields : []
+                },
+                estadoAnterior: ev.before ?? null,
+                estadoPosterior: ev.after ?? null,
+                datosRecuperables: actionCode === "DELETE" ? (ev.before ?? null) : (ev.after ?? ev.before ?? null),
+                ...(cloudSnap ? {
+                    snapshotNubeId: matchBkp?.[1] || cloudSnap.id || null,
+                    snapshotNubeMeta: {
+                        fecha: cloudSnap.fecha || null,
+                        hora: cloudSnap.hora || null,
+                        motivo: cloudSnap.motivo || null,
+                        usuario: cloudSnap.usuario || null
+                    },
+                    data: cloudSnap.data || cloudSnap
+                } : {})
+            };
+
+            const safeRec = String(ev.record_id || "registro").replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 40) || "registro";
+            const safeMod = String(ev.module_key || "modulo").replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 40) || "modulo";
+            const dateStamp = new Date(Number(ev.created_at) || Date.now()).toISOString().replace(/[:T]/g, "-").slice(0, 16);
+            const fileName = `Respaldo_${safeRec}_${safeMod}_${dateStamp}.json`;
+
+            const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = fileName;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+            if (typeof mostrarToast === "function") {
+                mostrarToast(`✓ Respaldo descargado: ${fileName}`, "success");
+            }
+        } catch (err) {
+            if (typeof mostrarToast === "function") {
+                mostrarToast(err?.message || "No se pudo descargar el respaldo del registro.", "error");
+            } else {
+                console.error("Error descargando respaldo:", err);
+            }
+        } finally {
+            if (btnEl) btnEl.disabled = false;
         }
     };
 

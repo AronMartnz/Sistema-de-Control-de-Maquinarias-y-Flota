@@ -333,6 +333,8 @@ async function ejecutarPruebas() {
         'script.js contiene motor de chat en vivo y soporte interactivo dentro de la aplicación con Aron Martinez (ServiTec Pro)', 'Widget Soporte');
     assert(scriptContent.includes('generarEtiquetaRemitenteChat') && scriptContent.includes('chat-remitente-tag-usuario'), 
         'Cada mensaje del chat muestra claramente el nombre y usuario de quien lo envía (@usuario)', 'Nombre Remitente Chat');
+    assert(indexHtml.includes('<th>Respaldo</th>') && scriptContent.includes('descargarRespaldoEventoAudit'),
+        'La tabla de auditoría incluye columna Respaldo y botón por fila para descargar el respaldo JSON', 'Auditoría Respaldo Fila');
 
     // -------------------------------------------------------------
     // RESUMEN GENERAL DE PRUEBAS

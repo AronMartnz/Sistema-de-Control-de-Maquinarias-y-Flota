@@ -5253,6 +5253,11 @@ button.dashboard-indicador{font-family:inherit;text-align:left;cursor:pointer}
     overflow-wrap: anywhere;
     font-variant-numeric: tabular-nums;
 }
+.audit-download-btn {
+    white-space: nowrap;
+    font-size: 12px;
+    padding: 6px 10px;
+}
 .audit-pagination-bar {
     display: flex;
     align-items: center;
