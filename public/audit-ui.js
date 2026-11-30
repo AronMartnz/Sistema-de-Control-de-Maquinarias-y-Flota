@@ -208,5 +208,14 @@
       ensureAuditPanel();
       window.cargarAuditoriaCambios(true);
     }
+    // Backup rendering can replace its contents after initial load. Re-mount
+    // the audit panel whenever that subtree is refreshed while access is open.
+    const auditObserver = new MutationObserver(() => {
+      if (sessionStorage.getItem("corssen_modulo_respaldos_desbloqueado") === "true" &&
+          !byId("panelAuditoriaCambios") && ensureAuditPanel()) {
+        window.cargarAuditoriaCambios(true);
+      }
+    });
+    auditObserver.observe(document.body, { childList: true, subtree: true });
   });
 })();
