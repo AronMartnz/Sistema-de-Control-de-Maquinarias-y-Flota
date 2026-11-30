@@ -202,5 +202,11 @@
         return result;
       };
     }
+    // The backup module may render before DOMContentLoaded when the unlock
+    // state is restored. Mount and load the panel immediately in that case.
+    if (sessionStorage.getItem("corssen_modulo_respaldos_desbloqueado") === "true") {
+      ensureAuditPanel();
+      window.cargarAuditoriaCambios(true);
+    }
   });
 })();
