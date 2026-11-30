@@ -190,32 +190,41 @@
     window.cargarAuditoriaCambios(false);
   };
 
+  let auditPanelLoaded = false;
+  function syncAuditPanel() {
+    const host = byId("vistaContenidoRespaldos") || byId("respaldosMantencion");
+    if (!host) return;
+    ensureAuditPanel();
+    const content = byId("vistaContenidoRespaldos");
+    const section = byId("respaldosMantencion");
+    const unlockedByState = sessionStorage.getItem("corssen_modulo_respaldos_desbloqueado") === "true";
+    const visible = content && section &&
+      getComputedStyle(content).display !== "none" &&
+      getComputedStyle(section).display !== "none";
+    if ((unlockedByState || visible) && !auditPanelLoaded) {
+      auditPanelLoaded = true;
+      window.cargarAuditoriaCambios(true);
+    }
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
     const originalRender = window.renderizarModuloRespaldos;
     if (typeof originalRender === "function") {
       window.renderizarModuloRespaldos = function(...args) {
         const result = originalRender.apply(this, args);
-        if (sessionStorage.getItem("corssen_modulo_respaldos_desbloqueado") === "true") {
-          ensureAuditPanel();
-          window.cargarAuditoriaCambios(true);
-        }
+        syncAuditPanel();
         return result;
       };
     }
-    // The backup module may render before DOMContentLoaded when the unlock
-    // state is restored. Mount and load the panel immediately in that case.
-    if (sessionStorage.getItem("corssen_modulo_respaldos_desbloqueado") === "true") {
-      ensureAuditPanel();
-      window.cargarAuditoriaCambios(true);
-    }
-    // Backup rendering can replace its contents after initial load. Re-mount
-    // the audit panel whenever that subtree is refreshed while access is open.
-    const auditObserver = new MutationObserver(() => {
-      if (sessionStorage.getItem("corssen_modulo_respaldos_desbloqueado") === "true" &&
-          !byId("panelAuditoriaCambios") && ensureAuditPanel()) {
-        window.cargarAuditoriaCambios(true);
-      }
+    syncAuditPanel();
+    // Keep the panel present if backup rendering replaces the section,
+    // and detect when the protected content becomes visible.
+    const auditObserver = new MutationObserver(syncAuditPanel);
+    auditObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["style", "class"]
     });
-    auditObserver.observe(document.body, { childList: true, subtree: true });
   });
 })();
